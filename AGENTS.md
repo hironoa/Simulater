@@ -50,7 +50,15 @@
   - `windows`: MinGW-Builds の gcc で `build.bat`（`CC=gcc`）を実行し、`tests\run_tests.bat` と `rl78\tests\run_tests.bat` を走らせ、clang でもビルドします。成果物 `sim-windows-x64` に、ビルドした `sim.exe` と同梱のファイルを置きます。
   - `macos`: `tests/run_tests.sh` を走らせます。
   - 失敗の通知が来たら、ジョブのログで失敗した確認の名前と件数（`checks run: N` / `実行 N 件`）を見て、その PR の変更が原因なら直します。main でも同じく落ちるものは、別の PR で直し、PR の本文にそう書きます。
-- **マージは PR ごとに利用者に確認してから**行います。確認するときは、レビューの状態（`has_unresolved_findings`、未解決のスレッド）、CI の結果、試験の件数を添えます。Codex のレビューが利用上限などで動かなかったときは、そのことも書きます。
+- **レビューと CI が通った PR は、利用者に確認せずにマージします。** 通ったと言えるのは、次のすべてがそろったときです。
+  - `codex-review-state:v1` の `commit_sha` が最新のコミットと一致し、`status` が `completed`、`has_unresolved_findings` が `false`
+  - 未解決のレビューのスレッドがない
+  - CI がすべて成功し、`mergeStateStatus` が `CLEAN`
+- マージしたら、レビューの状態、CI の結果、試験の件数を利用者に報告します。
+- 次のときはマージせずに、利用者に知らせて指示を待ちます。
+  - Codex のレビューが利用上限などで動かなかった
+  - CI が落ちている（main でも同じく落ちるものを含む）
+  - 利用者が止めた PR
 - マージは merge commit で行います（リポジトリの履歴に合わせる）。マージ API が 502 を返すことがあります。そのときは `gh api -X PUT repos/hironoa/Simulater/pulls/<番号>/merge -f merge_method=merge -f sha=<完全な sha>` を 60 秒おきに再試行し、`git merge-base --is-ancestor <sha> origin/main` で main に入ったことを確かめます。
 - マージしたら、確認を取らずに次を行います。
   1. PR のブランチを消し、`git ls-remote --heads origin <ブランチ>` で消えたことを確かめる。消すのはマージした PR のブランチだけ。
