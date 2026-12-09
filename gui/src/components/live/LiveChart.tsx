@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "reac
 import { useShallow } from "zustand/react/shallow";
 import { useWaveformStore } from "../../store/useWaveformStore";
 import { useLiveStore } from "../../live/liveStore";
+import { shouldWriteLiveHover, readLiveHover } from "../../live/liveHover";
 import { liveRecord } from "../../live/liveRecord";
 import { drawLive, type LiveHoverPoint } from "../../live/liveCanvas";
 import { leftMargin, rightMargin, rightAxisWidth, visibleRightAxes } from "../../utils/laneLabels";
@@ -21,6 +22,10 @@ export function LiveChart() {
   const ref = useRef<HTMLCanvasElement>(null);
   const lastRev = useRef(-1);
   const hover = useRef<LiveHoverPoint | null>(null);
+  const lastHoverWrite = useRef<number | null>(null);
+  const clearHover = () => {
+    if (useLiveStore.getState().hover !== null) useLiveStore.setState({ hover: null });
+  };
   const [stats, setStats] = useState<LiveDrawStats>({ fps: 0, lastDrawMs: 0, points: 0 });
   const { windowSize, periodMs } = useLiveStore(useShallow((s) => ({
     windowSize: s.windowSize, periodMs: s.sim.periodMs,
@@ -120,12 +125,19 @@ export function LiveChart() {
         rightTickCharacters.current = res.maxRightTickCharacters;
         lastRev.current = -1;
       }
+      const previousHover = useLiveStore.getState().hover;
+      if (!res.cursor) clearHover();
+      else if (shouldWriteLiveHover(lastHoverWrite.current, now, previousHover?.timeMs ?? null, res.cursor.timeMs)) {
+        // 描画で選んだ標本を使い、表のための探索は増やさない。
+        useLiveStore.setState({ hover: readLiveHover(liveRecord, res.cursor) });
+        lastHoverWrite.current = now;
+      }
       drawMs = performance.now() - t0;
       points = res.points;
       frames++;
     };
     raf = requestAnimationFrame(tick);
-    return () => cancelAnimationFrame(raf);
+    return () => { cancelAnimationFrame(raf); clearHover(); };
   }, []);
 
   useEffect(() => {
@@ -140,7 +152,7 @@ export function LiveChart() {
           hover.current = { x: event.clientX - bounds.left, y: event.clientY - bounds.top };
           lastRev.current = -1;
         }}
-        onPointerLeave={() => { hover.current = null; lastRev.current = -1; }} />
+        onPointerLeave={() => { hover.current = null; clearHover(); lastRev.current = -1; }} />
       {layout.length === 0 && (
         <div className="absolute inset-0 flex items-center justify-center text-sm text-gray-400 pointer-events-none">
           左の信号設定でチェックした信号が、実行中ここに流れます

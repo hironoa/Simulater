@@ -9,6 +9,8 @@ export interface LiveSimState extends SimState {
   func: string;
 }
 
+export interface LiveHover { timeMs: number; values: Record<string, number> }
+
 export interface LiveStoreState {
   mode: LiveMode;
   info: SimInfo | null;
@@ -25,6 +27,8 @@ export interface LiveStoreState {
   maxSamples: number;
   /** 監視変数の最新値（数百 ms ごとにまとめて更新する） */
   values: Record<string, number | null>;
+  /** 古い標本の破棄で index がずれるため、時刻と生の値を保持する。 */
+  hover: LiveHover | null;
   lastError: string | null;
 }
 
@@ -41,6 +45,7 @@ export const initialLiveState: LiveStoreState = {
   windowSize: DEFAULT_LAYOUT.windowSize,
   maxSamples: DEFAULT_LAYOUT.maxSamples,
   values: {},
+  hover: null,
   lastError: null,
 };
 

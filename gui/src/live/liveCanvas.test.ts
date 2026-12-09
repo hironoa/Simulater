@@ -501,14 +501,15 @@ describe("drawLive", () => {
   });
   it("offでは縦線と時刻だけを描く", () => {
     const { ctx, paints } = fake();
-    drawLive(ctx, 600, 200, 1, states(), [lane("a")], 5, 5, style, "off", { x: 200, y: 50 }, "off");
+    const result = drawLive(ctx, 600, 200, 1, states(), [lane("a")], 5, 5, style, "off", { x: 200, y: 50 }, "off");
+    expect(result.cursor).toEqual({ index: 0, timeMs: 0 });
     expect(paints.filter(p => p.font.startsWith("11px")).map(p => p.text)).toEqual(["0 ms"]);
   });
   it.each([{ x: 149, y: 50 }, { x: 581, y: 50 }, { x: 200, y: 9 }, { x: 200, y: 111 }])(
     "波形領域外%sではホバーの線も文字も描かない", hover => {
       const baseline = fake(), actual = fake();
-      drawLive(baseline.ctx, 600, 200, 1, states(), [lane("a")], 5, 5, style);
-      drawLive(actual.ctx, 600, 200, 1, states(), [lane("a")], 5, 5, style, "off", hover);
+      expect(drawLive(baseline.ctx, 600, 200, 1, states(), [lane("a")], 5, 5, style).cursor).toBeNull();
+      expect(drawLive(actual.ctx, 600, 200, 1, states(), [lane("a")], 5, 5, style, "off", hover).cursor).toBeNull();
       expect(actual.calls).toEqual(baseline.calls);
     });
   it("窓が空ならホバーを描かず、標本のない右側でも最後の値を保つ", () => {
@@ -516,7 +517,8 @@ describe("drawLive", () => {
     drawLive(empty.ctx, 600, 200, 1, new LiveRecord(), [lane("a")], 5, 5, style, "off", { x: 400, y: 50 });
     expect(empty.paints.some(p => p.font.startsWith("11px"))).toBe(false);
     const { ctx, paints } = fake();
-    drawLive(ctx, 600, 200, 1, states([0, 1]), [lane("a")], 5, 5, style, "off", { x: 580, y: 50 });
+    expect(drawLive(ctx, 600, 200, 1, states([0, 1]), [lane("a")], 5, 5, style, "off", { x: 580, y: 50 }).cursor)
+      .toEqual({ index: 1, timeMs: 5 });
     expect(paints.filter(p => p.font.startsWith("11px")).map(p => p.text)).toEqual(["1", "5 ms"]);
   });
   it("重なるラベルをレーン内でずらし、右端では縦線の左に置く", () => {
@@ -544,6 +546,6 @@ describe("drawLive", () => {
 
   it("記録が空でも落ちない", () => {
     const { ctx } = fake();
-    expect(drawLive(ctx, 600, 200, 1, new LiveRecord(), [lane("a")], 100, 5, style)).toEqual({ points: 0, xMin: 0, xMax: 495, maxTickCharacters: 0, maxRightTickCharacters: 0 });
+    expect(drawLive(ctx, 600, 200, 1, new LiveRecord(), [lane("a")], 100, 5, style)).toEqual({ points: 0, xMin: 0, xMax: 495, maxTickCharacters: 0, maxRightTickCharacters: 0, cursor: null });
   });
 });
