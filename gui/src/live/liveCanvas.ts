@@ -257,7 +257,7 @@ export function liveHoverData(
   return { index, timeMs: steps[index] * periodMs, labels };
 }
 
-export interface LiveDrawResult { points: number; xMin: number; xMax: number; maxTickCharacters: number; maxRightTickCharacters: number }
+export interface LiveDrawResult { cursor: { index: number; timeMs: number } | null; points: number; xMin: number; xMax: number; maxTickCharacters: number; maxRightTickCharacters: number }
 
 /**
  * 記録の直近 n 点を描く。width / height は CSS px、dpr は devicePixelRatio。
@@ -511,5 +511,6 @@ export function drawLive(
     label(`${cursor.timeMs} ms`, plotBottom + 11.5, style.axisColor, true);
     ctx.restore();
   }
-  return { points, xMin, xMax, maxTickCharacters, maxRightTickCharacters };
+  return { points, xMin, xMax, maxTickCharacters, maxRightTickCharacters,
+    cursor: cursor ? { index: cursor.index, timeMs: cursor.timeMs } : null };
 }

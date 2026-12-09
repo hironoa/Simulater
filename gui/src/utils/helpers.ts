@@ -102,7 +102,7 @@ export function toPhysical(raw: number, conv: { lsb: number; offset: number }): 
 }
 
 export function formatPhysical(value: number, conv: { lsb: number; offset: number }): number {
-  return conv.lsb !== 1 || conv.offset !== 0 ? Number(value.toPrecision(7)) : value;
+  return conv.lsb !== 1 || conv.offset !== 0 || !Number.isInteger(value) ? Number(value.toPrecision(7)) : value;
 }
 
 export function calculateAutoYRange(

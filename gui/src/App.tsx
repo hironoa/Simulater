@@ -8,7 +8,7 @@ import { useWaveformStore } from "./store/useWaveformStore";
 import { useShallow } from "zustand/react/shallow";
 import { loadDroppedFiles } from "./utils/loadDroppedFiles";
 import { cn } from "./utils/helpers";
-import { useLiveStore } from "./live/liveStore";
+import { selectLiveRunning, useLiveStore } from "./live/liveStore";
 import { liveController } from "./live/controller";
 import { LiveBar } from "./components/live/LiveBar";
 import { LiveChart } from "./components/live/LiveChart";
@@ -37,14 +37,13 @@ export default function App() {
 
   // 同一オリジンに sim gui がいればライブモード、いなければ従来の Viewer のまま
   const liveMode = useLiveStore((s) => s.mode);
-  const liveRunning = useLiveStore((s) => s.sim.running);
+  const showLiveChart = useLiveStore(selectLiveRunning);
   useEffect(() => {
     if (liveStarted) return;
     liveStarted = true;
     void liveController().start();
   }, []);
   const isLive = liveMode === "live";
-  const showLiveChart = isLive && liveRunning;
 
   const sidebarRef = useRef<HTMLDivElement>(null);
   const tableRef = useRef<HTMLDivElement>(null);

@@ -1,3 +1,5 @@
+import { selectLiveRunning, useLiveStore } from "../live/liveStore";
+import { formatMeasureValue } from "../utils/measureValue";
 import { displaySignalName } from "../utils/displaySignalName";
 import { useCompareView } from "../hooks/useCompareView";
 import { compareSample } from "../utils/compareView";
@@ -51,7 +53,10 @@ export function MeasureTable({ id = "measure-table", forceTransposed }: { id?: s
       setTableContentWidth: state.setTableContentWidth
     })));
 
+  const liveRunning = useLiveStore(selectLiveRunning);
   const view = useCompareView();
+  const useLiveHover = liveRunning && !view.enabled;
+  const liveHover = useLiveStore(s => useLiveHover ? s.hover : null);
   const signalSettings = view.enabled ? view.settings : storedSignalSettings;
   const compareData = useWaveformStore(s => s.compareChartData);
   const inactive = useWaveformStore((s) => s.inactive);
@@ -91,7 +96,7 @@ export function MeasureTable({ id = "measure-table", forceTransposed }: { id?: s
   const tableRef = useRef<HTMLTableElement>(null);
 
   useLayoutEffect(() => {
-    if (isTableTransposed || cursors.length === 0 && !hoverCursor) {
+    if (isTableTransposed || cursors.length === 0 && !hoverCursor && !liveHover) {
       setTableContentWidth(null);
       return;
     }
@@ -113,7 +118,7 @@ export function MeasureTable({ id = "measure-table", forceTransposed }: { id?: s
       observer.disconnect();
       cancelAnimationFrame(animFrame);
     };
-  }, [isTableTransposed, cursors.length, hoverCursor, setTableContentWidth]);
+  }, [isTableTransposed, cursors.length, hoverCursor, liveHover, setTableContentWidth]);
 
   useLayoutEffect(() => {
     if (!isTableTransposed || hasCompareColumns) {
@@ -144,7 +149,7 @@ export function MeasureTable({ id = "measure-table", forceTransposed }: { id?: s
         cancelAnimationFrame(animFrame);
       };
     }
-  }, [isTableTransposed, cursors, hoverCursor, showTable, hasCompareColumns, signalSettings]);
+  }, [isTableTransposed, cursors, hoverCursor, liveHover, showTable, hasCompareColumns, signalSettings]);
 
   if (!showTable) return null;
 
@@ -154,12 +159,13 @@ export function MeasureTable({ id = "measure-table", forceTransposed }: { id?: s
     isHover: false,
     originalIndex: idx,
   }));
-  const activeHover = hoverCursor || { time: 0, index: 0 };
+  const activeHover = useLiveHover ? { time: liveHover?.timeMs ?? 0, index: 0 }
+    : hoverCursor || { time: 0, index: 0 };
   displayRows.unshift({
     ...activeHover,
     isHover: true,
     originalIndex: -1,
-    isEmptyHover: !hoverCursor,
+    isEmptyHover: useLiveHover ? !liveHover : !hoverCursor,
   });
 
   const renderFormattedValue = (
@@ -167,8 +173,15 @@ export function MeasureTable({ id = "measure-table", forceTransposed }: { id?: s
     index: number,
     isEmptyHover?: boolean,
     side = "",
+    isHover = false,
   ) => {
     if (isEmptyHover) return "-";
+    if (useLiveHover && isHover) {
+      const raw = liveHover?.values[sig];
+      if (raw === undefined || Number.isNaN(raw)) return "-";
+      const conv = getDisplayConversion(sig, lsbMapping, offsetMapping, valueDisplayMode);
+      return formatMeasureValue(raw, conv, modeMapping[sig]?.[raw]);
+    }
     if (!chartData) return "-";
     if (view.enabled) {
       const step = view.chartData?.steps[index];
@@ -200,17 +213,7 @@ export function MeasureTable({ id = "measure-table", forceTransposed }: { id?: s
     if (rawVal === null || rawVal === undefined) return "-";
 
     const conv = getDisplayConversion(sig, lsbMapping, offsetMapping, valueDisplayMode);
-    let physVal = toPhysical(rawVal, conv);
-    let displayVal = formatPhysical(physVal, conv);
-
-    let str = String(displayVal);
-    if (
-      modeMapping[sig] &&
-      modeMapping[sig][rawVal] !== undefined
-    ) {
-      str += ` (${modeMapping[sig][rawVal]})`;
-    }
-    return str;
+    return formatMeasureValue(rawVal, conv, modeMapping[sig]?.[rawVal]);
   };
 
   return (
@@ -364,6 +367,7 @@ export function MeasureTable({ id = "measure-table", forceTransposed }: { id?: s
                               c.index,
                               (c as any).isEmptyHover,
                               side,
+                              c.isHover,
                             )}
                           </td>
                         ))}
@@ -485,6 +489,7 @@ export function MeasureTable({ id = "measure-table", forceTransposed }: { id?: s
                               c.index,
                               (c as any).isEmptyHover,
                               side,
+                              c.isHover,
                             )}
                           </td>
                         ))}

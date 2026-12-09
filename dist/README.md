@@ -18,11 +18,11 @@
 
 | 項目 | 内容 |
 | --- | --- |
-| ビルド元 | `sim.exe` は `c738b98`（PR #71）のまま。`sim_gui.html` だけ `f27196f` のもの（仕向切替時に未記録の信号で画面が真っ白になる不具合の修正。C のソースは変えていないので `sim.exe` は作り直していない） |
-| ビルドした日 | `sim.exe` は 2026-11-20、`sim_gui.html` は 2026-11-27 |
+| ビルド元 | `sim.exe` は `c738b98`（PR #71）のまま。`sim_gui.html` だけ `0b8ce44` のもの（実行中も計測表の Hov 列にマウス位置の時刻と値を出す変更と、換算のない小数を有効 7 桁に丸める変更。C のソースは変えていないので `sim.exe` は作り直していない） |
+| ビルドした日 | `sim.exe` は 2026-11-20、`sim_gui.html` は 2026-12-09 |
 | ビルド方法 | この Windows PC で `tools\build_dist.bat`（WinLibs の MinGW-w64 gcc 16.2.0、x86_64、posix-seh、UCRT。`build.bat` の `CC=gcc`）を実行して作った。`sim_gui.html` は Mac の `npm run build`（`gui/dist/sim_gui.html`）の写し |
 | 依存する DLL | Windows 標準のものだけ（KERNEL32、SHELL32、WS2_32、UCRT）。MinGW の DLL は要らない |
-| 確認 | 同じソースで、Windows の `tests\run_tests.bat`（`CC=gcc`、clang 18.1.8 を PATH に）928 件がすべて成功。GUI の `npx vitest run` 420 件と `npx tsc --noEmit` が成功し、模擬サーバ（`npm run mock`）で、監視中の `s_tick` と同じ変数の `drv.c/s_tick` を含むテスト CSV を再生しても、信号設定・計測表・変数モニタが `s_tick` の 1 行のままであることを確かめた。`sim.exe` は起動して使い方の表示が出ることだけを確かめた。`sim_gui.html` の差し替えでは、GUI の `npm test` 441 件と `npm run lint` が成功し、模擬サーバ（`npm run mock`）で、仕向（国内 / EU / 選択なし）をステップ直後・計測表表示中・実行中・一時停止中に切り替えてもエラーや画面の真っ白化が起きないことを確かめた |
+| 確認 | 同じソースで、Windows の `tests\run_tests.bat`（`CC=gcc`、clang 18.1.8 を PATH に）928 件がすべて成功。GUI の `npx vitest run` 420 件と `npx tsc --noEmit` が成功し、模擬サーバ（`npm run mock`）で、監視中の `s_tick` と同じ変数の `drv.c/s_tick` を含むテスト CSV を再生しても、信号設定・計測表・変数モニタが `s_tick` の 1 行のままであることを確かめた。`sim.exe` は起動して使い方の表示が出ることだけを確かめた。`sim_gui.html` の差し替えでは、GUI の `npm test` 464 件と `npm run lint` が成功し、模擬サーバ（`npm run mock`）で、実行中の波形にマウスを置くと計測表の Hov 列に縦線と同じ時刻と値が出ること、波形が流れる間も更新されること、マウスを外すと `-` に戻ること、一時停止して再開したあとも Hov が出ること、float の値が有効 7 桁（`-18.73813`）で出ることを確かめた |
 
 普段の配布物は CI（GitHub Actions の `windows` ジョブの成果物 `sim-windows-x64`）が作ります。
 このフォルダは、CI を使えなかったときの代わりに置いたものです。ソースを変えても自動では作り直されないので、
