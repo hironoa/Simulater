@@ -52,3 +52,7 @@ export const initialLiveState: LiveStoreState = {
 export const useLiveStore = create<LiveStoreState>(() => ({ ...initialLiveState }));
 
 export const isLive = () => useLiveStore.getState().mode === "live";
+
+/** App のライブ描画と計測表で共有する実行中の判定。 */
+export const selectLiveRunning = (s: { mode: LiveMode; sim: { running: boolean } }): boolean =>
+  s.mode === "live" && s.sim.running;

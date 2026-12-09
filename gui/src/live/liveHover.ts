@@ -1,9 +1,10 @@
 import type { LiveRecord } from "./liveRecord";
 import type { LiveHover } from "./liveStore";
 
-/** 表の更新は100msに1回まで。同じ標本時刻なら書き込まない。 */
-export function shouldWriteLiveHover(lastWrite: number | null, now: number, previousTimeMs: number | null, timeMs: number): boolean {
-  return previousTimeMs !== timeMs && (lastWrite === null || now - lastWrite >= 100);
+/** 表の更新は100msに1回まで。時刻が変わった更新は間引いても後で再試行する。 */
+export function getLiveHoverWriteAction(lastWrite: number | null, now: number, previousTimeMs: number | null, timeMs: number): "write" | "retry" | "none" {
+  if (previousTimeMs === timeMs) return "none";
+  return lastWrite === null || now - lastWrite >= 100 ? "write" : "retry";
 }
 
 /** 描画が選んだ index はここだけで使い、標本が捨てられても変わらない値を渡す。 */

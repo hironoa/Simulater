@@ -1,8 +1,8 @@
 import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { useShallow } from "zustand/react/shallow";
 import { useWaveformStore } from "../../store/useWaveformStore";
-import { useLiveStore } from "../../live/liveStore";
-import { shouldWriteLiveHover, readLiveHover } from "../../live/liveHover";
+import { selectLiveRunning, useLiveStore } from "../../live/liveStore";
+import { getLiveHoverWriteAction, readLiveHover } from "../../live/liveHover";
 import { liveRecord } from "../../live/liveRecord";
 import { drawLive, type LiveHoverPoint } from "../../live/liveCanvas";
 import { leftMargin, rightMargin, rightAxisWidth, visibleRightAxes } from "../../utils/laneLabels";
@@ -69,6 +69,18 @@ export function LiveChart() {
   useEffect(() => { lastRev.current = -1; tickCharacters.current = 0; rightTickCharacters.current = 0; }, [layout, theme, showMode, size.w, size.h]);
 
   useEffect(() => {
+    const resetHover = () => {
+      hover.current = null;
+      lastHoverWrite.current = null;
+      clearHover();
+    };
+    if (!selectLiveRunning(useLiveStore.getState())) resetHover();
+    const unsubscribe = useLiveStore.subscribe((state, previous) => {
+      if (selectLiveRunning(state) === selectLiveRunning(previous)) return;
+      // 一時停止中もマウントされたままなので、停止時に古いホバーを消す。
+      if (!selectLiveRunning(state)) resetHover();
+      lastRev.current = -1;
+    });
     let raf = 0;
     let lastDraw = 0;
     let frames = 0;
@@ -77,6 +89,8 @@ export function LiveChart() {
     let points = 0;
     const tick = (now: number) => {
       raf = requestAnimationFrame(tick);
+      // 非表示の Canvas から停止中のホバーを書き戻さない。
+      if (!selectLiveRunning(useLiveStore.getState())) return;
       const cv = ref.current;
       if (!cv) return;
       if (now - fpsSince >= 1000) {
@@ -127,17 +141,23 @@ export function LiveChart() {
       }
       const previousHover = useLiveStore.getState().hover;
       if (!res.cursor) clearHover();
-      else if (shouldWriteLiveHover(lastHoverWrite.current, now, previousHover?.timeMs ?? null, res.cursor.timeMs)) {
-        // 描画で選んだ標本を使い、表のための探索は増やさない。
-        useLiveStore.setState({ hover: readLiveHover(liveRecord, res.cursor) });
-        lastHoverWrite.current = now;
+      else {
+        const action = getLiveHoverWriteAction(lastHoverWrite.current, now, previousHover?.timeMs ?? null, res.cursor.timeMs);
+        if (action === "write") {
+          // 描画で選んだ標本を使い、表のための探索は増やさない。
+          useLiveStore.setState({ hover: readLiveHover(liveRecord, res.cursor) });
+          lastHoverWrite.current = now;
+        } else if (action === "retry") {
+          // 次の標本やマウス移動がなくても、間引いた最後の更新を反映する。
+          lastRev.current = -1;
+        }
       }
       drawMs = performance.now() - t0;
       points = res.points;
       frames++;
     };
     raf = requestAnimationFrame(tick);
-    return () => { cancelAnimationFrame(raf); clearHover(); };
+    return () => { unsubscribe(); cancelAnimationFrame(raf); clearHover(); };
   }, []);
 
   useEffect(() => {

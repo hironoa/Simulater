@@ -1,4 +1,4 @@
-import { useLiveStore } from "../live/liveStore";
+import { selectLiveRunning, useLiveStore } from "../live/liveStore";
 import { formatMeasureValue } from "../utils/measureValue";
 import { displaySignalName } from "../utils/displaySignalName";
 import { useCompareView } from "../hooks/useCompareView";
@@ -53,8 +53,10 @@ export function MeasureTable({ id = "measure-table", forceTransposed }: { id?: s
       setTableContentWidth: state.setTableContentWidth
     })));
 
-  const liveHover = useLiveStore(s => chartData ? null : s.hover);
+  const liveRunning = useLiveStore(selectLiveRunning);
   const view = useCompareView();
+  const useLiveHover = liveRunning && !view.enabled;
+  const liveHover = useLiveStore(s => useLiveHover ? s.hover : null);
   const signalSettings = view.enabled ? view.settings : storedSignalSettings;
   const compareData = useWaveformStore(s => s.compareChartData);
   const inactive = useWaveformStore((s) => s.inactive);
@@ -157,13 +159,13 @@ export function MeasureTable({ id = "measure-table", forceTransposed }: { id?: s
     isHover: false,
     originalIndex: idx,
   }));
-  const activeHover = !chartData ? { time: liveHover?.timeMs ?? 0, index: 0 }
+  const activeHover = useLiveHover ? { time: liveHover?.timeMs ?? 0, index: 0 }
     : hoverCursor || { time: 0, index: 0 };
   displayRows.unshift({
     ...activeHover,
     isHover: true,
     originalIndex: -1,
-    isEmptyHover: chartData ? !hoverCursor : !liveHover,
+    isEmptyHover: useLiveHover ? !liveHover : !hoverCursor,
   });
 
   const renderFormattedValue = (
@@ -174,12 +176,13 @@ export function MeasureTable({ id = "measure-table", forceTransposed }: { id?: s
     isHover = false,
   ) => {
     if (isEmptyHover) return "-";
-    if (!chartData) {
-      const raw = isHover ? liveHover?.values[sig] : undefined;
+    if (useLiveHover && isHover) {
+      const raw = liveHover?.values[sig];
       if (raw === undefined || Number.isNaN(raw)) return "-";
       const conv = getDisplayConversion(sig, lsbMapping, offsetMapping, valueDisplayMode);
       return formatMeasureValue(raw, conv, modeMapping[sig]?.[raw]);
     }
+    if (!chartData) return "-";
     if (view.enabled) {
       const step = view.chartData?.steps[index];
       if (step === undefined) return "—";
