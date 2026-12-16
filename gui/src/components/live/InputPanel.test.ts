@@ -26,14 +26,36 @@ describe("入力カードの表示", () => {
     expect(render(item({ name: "engine.c/s_cnt" }))).toContain(">rpm</span>");
   });
 
-  it("保存したraw651を物理値25.1で表示し、単位と生の値の案内を付ける", () => {
+  it("保存したraw651を物理値25.1で表示し、現在値は物理値と生の値、反映待ちは物理値で出す", () => {
     Object.assign(wave, { lsbMapping: { temperature: "0.1" }, offsetMapping: { temperature: "-40" }, unitMapping: { temperature: "℃" } });
-    const html = render(item({ value: 651 }), 650, "652", "651");
+    const html = render(item({ value: 651 }), 651, "652", "651");
     expect(html).toContain('value="25.2"'); // 欄は保存値より反映待ちの値を優先する
-    expect(html).toContain("物理値"); expect(html).toContain("℃");
-    expect(html).toContain("反映待ち: 25.2"); expect(html).toContain("固定値: 25.1");
-    expect(html).toContain("生の値: 現在 650 / 反映待ち 652 / 固定 651");
+    expect(html).toContain("現在 25.1 ℃ (651)");
+    expect(html).toContain("反映待ち 25.2 ℃"); expect(html).toContain("生の値: 652");
+    expect(html).not.toContain("固定値"); expect(html).not.toContain(">物理値<");
+    expect(html).toContain("固定中");
+    expect(html).toContain('aria-pressed="true" title="物理値で入力します"');
     expect(html).toContain("ドラッグで並べ替え");
+  });
+  it("生の値で入力するカードは、欄と反映待ちを生の値で出し、現在値は物理値 (生の値) のまま", () => {
+    Object.assign(wave, { lsbMapping: { temperature: "0.1" }, offsetMapping: { temperature: "-40" }, unitMapping: { temperature: "℃" } });
+    const html = render(item({ value: 651, raw: true, hold: false }), 651, "652");
+    expect(html).toContain('value="652"');
+    expect(html).toContain("現在 25.1 ℃ (651)");
+    expect(html).toContain("反映待ち 652<");
+    expect(html).toContain('aria-pressed="true" title="生の値で入力します"');
+    expect(html).not.toContain(">℃</span>"); // 欄の横の単位は出さない
+    expect(html).toContain("<svg"); expect(html).not.toContain("固定中");
+  });
+  it("換算のない信号は現在値に括弧を付けず、切り替えを出さない。監視から外れていれば —", () => {
+    const html = render(item({ widget: "slider" }), 7);
+    expect(html).toContain("現在 7<"); expect(html).not.toContain("入力の単位");
+    expect(render(item({ monitor: false }), 7)).toContain("現在 —");
+  });
+  it("ボタンと状態には現在値の行を出さない", () => {
+    expect(render(item({ widget: "button" }), 1)).not.toContain("現在");
+    Object.assign(wave, { modeMapping: { temperature: { 0: "停止", 1: "運転" } } });
+    expect(render(item({ widget: "state" }), 1)).not.toContain("現在 ");
   });
   it("保存値よりサーバの固定値を欄に出す（別のタブで固定値を変えたあと）", () => {
     Object.assign(wave, { lsbMapping: { temperature: "0.1" }, offsetMapping: { temperature: "-40" } });
@@ -60,6 +82,10 @@ describe("入力カードの表示", () => {
     Object.assign(wave, { lsbMapping: { temperature: "0.1" }, offsetMapping: { temperature: "-40" } });
     const html = render(item({ widget: "toggle" }), 1);
     expect(html).not.toContain('>物理値<');
-    expect(html).toContain("1（ON）");
+    expect(html).toContain("現在 1（ON）");
+    // スイッチの位置は反映待ちに従い、文字はメモリの現在値と反映待ちを出す
+    const waiting = render(item({ widget: "toggle" }), 0, "1");
+    expect(waiting).toContain('aria-checked="true"');
+    expect(waiting).toContain("現在 0（OFF）"); expect(waiting).toContain("反映待ち 1<");
   });
 });

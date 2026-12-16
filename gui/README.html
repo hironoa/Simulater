@@ -501,8 +501,8 @@ footer a{color:var(--ch2)}
     <div>
       <h3 style="margin-top:0">知っておくこと</h3>
       <ul class="ticks2">
-        <li><span>書いた値は、止まっているときも含めて<b>次の周期の初め</b>に反映されます。それまでは「反映待ち: 値」と表示します。</span></li>
-        <li><span>LSB・オフセットを設定した変数は、入力も表示も<b>物理値</b>で行えます（書き込むのは生の値）。</span></li>
+        <li><span>書いた値は、止まっているときも含めて<b>次の周期の初め</b>に反映されます。それまでは「反映待ち 値」と表示します。</span></li>
+        <li><span>LSB・オフセットを設定した変数は、<b>物理値</b>で入力できます（書き込むのは生の値）。カードごとに生の値での入力にも切り替えられます。</span></li>
         <li><span>入力パネルと監視一覧は、仕向を選んでいるときは仕向ファイルに、「選択なし」のときはブラウザに保存します。表示点数と記録の上限はブラウザに保存します。</span></li>
         <li><span><kbd class="kbd">テスト CSV 再生</kbd> で、WinAMS のテスト CSV の入力を周期ごとに流せます。</span></li>
       </ul>
@@ -512,21 +512,68 @@ footer a{color:var(--ch2)}
   <div class="frame" style="margin-top:28px"><div class="bar"><i></i><i></i><i></i><span>一時停止したところ</span></div><img src="docs/guide/live_paused.jpg" alt="一時停止して記録の全体を表示した画面。走行モードの状態名が帯で表示されている" loading="lazy"></div>
   <p class="cap">一時停止すると、記録の全体が状態名や単位つきで表示されます。カーソル計測や画像コピーは、この状態で行います。</p>
 
+  <h3 id="input-card">入力カードの見方</h3>
+  <div class="split side">
+    <div><div class="frame"><img src="docs/guide/input_cards.png" alt="入力パネルのカード。状態、スライダ、数値、トグルの順に並び、数値のカードには「現在 250 rpm (500)」と「物理 | 生」の切り替えが出ている" loading="lazy"></div></div>
+    <div>
+  <ul class="ticks2">
+    <li><span><b>1 行目</b>: 左のつまみ（ドラッグで並べ替え）、信号名、種類（数値・スライダ・トグル・ボタン・状態）、<kbd class="kbd">固定</kbd>、×。固定しているあいだは <kbd class="kbd">固定中</kbd> になります。</span></li>
+    <li><span><b>2 行目</b>（数値とスライダだけ）: 「現在 値」の行。メモリの現在値を出し、反映待ちの値があればその右に「反映待ち 値」と出します。換算のある信号では、右端に「物理 | 生」の切り替えが出ます。</span></li>
+    <li><span><b>3 行目</b>: 値を入れるところ。数値は入力欄と <kbd class="kbd">書込</kbd>、スライダは最小・スライダー・最大・刻みです。トグルはスイッチの右に「現在 1（ON）」のように現在値を出します。ボタンと状態には現在値を出しません。</span></li>
+    <li><span>LSB・オフセットに換算のある信号の現在値は、「現在 25.1 ℃ (651)」のように物理値と単位のあとに括弧で生の値を出します。反映待ちの値は入力欄と同じ単位で出し、上にマウスを置くと生の値を確認できます。</span></li>
+    <li><span>固定している値は、入力欄やスライダーの値そのものです。まだ値を入れていない新しい固定には「値を入れると固定します」と出ます。</span></li>
+  </ul>
+    </div>
+  </div>
+
+  <div class="split" style="margin-top:28px">
+    <div style="--c:var(--ch4)">
+      <h3 style="margin-top:0">物理値と生の値の入力を切り替える</h3>
+      <ol class="steps">
+        <li><span>換算のある数値またはスライダのカードで、「現在」の行の右端にある「物理 | 生」を見ます。選んでいる側に色が付きます（物理は青、生はオレンジ）。</span></li>
+        <li><span><kbd class="kbd">生</kbd> を押すと、入力欄とスライダーが生の値に切り替わります。<kbd class="kbd">物理</kbd> を押すと物理値に戻ります。</span></li>
+        <li><span>値を入れて Enter か <kbd class="kbd">書込</kbd> を押します（スライダーは動かすと書き込みます）。</span></li>
+      </ol>
+      <p style="font-size:14px;color:var(--muted);margin:14px 0">例: lsb 0.1、offset -40 の信号で「生」を押すと、欄の 25.1 が 651 になり、スライダーの最小・最大・刻みの -40・60・0.5 は 0・1000・5 になります。現在値は「現在 25.1 ℃ (651)」のままです。</p>
+      <ul>
+        <li>切り替えはカードごとに保存します（ブラウザか仕向ファイル）。ツールバーの「値: 物理 / 生値」とは連動しません。</li>
+        <li>生の値で入力しているときは、換算のない信号と同じく、テスト CSV のセルと同じ書式で書き、書いた表記のまま送ります。欄の右に単位は出しません。</li>
+        <li>スライダーの最小・最大・刻みは、切り替えたときに換算し直します。lsb が負なら最小と最大を入れ替えます。</li>
+        <li>現在値の出し方は、どちらを選んでいても「物理値 (生の値)」です。</li>
+      </ul>
+    </div>
+    <div style="--c:var(--ch4)">
+      <h3 style="margin-top:0">↑↓ で値を増減する</h3>
+      <ol class="steps">
+        <li><span>数値のカードの入力欄をクリックします。</span></li>
+        <li><span><kbd class="kbd">↑</kbd> を押すと 1 刻み増え、<kbd class="kbd">↓</kbd> を押すと 1 刻み減ります。Shift を押しながらだと 10 刻みずつ変わります。</span></li>
+        <li><span>値が決まったら Enter か <kbd class="kbd">書込</kbd> を押して書き込みます。↑↓ だけでは書き込みません（押し間違いで値が入らないようにするため）。</span></li>
+      </ol>
+      <p style="font-size:14px;color:var(--muted);margin:14px 0">例: 生の値の欄で <code>0x1F4</code> に ↑ を押すと <code>0x1F5</code>、<code>0x00ff</code> は <code>0x0100</code> になります。lsb 0.1 の信号を物理値で入力しているときは、25.1 に ↑ を押すと 25.2 になります。</p>
+      <ul>
+        <li>刻みは、生の値で入力しているとき（換算のない信号を含む）は 1、物理値で入力しているときは生の値 1 つ分（lsb の絶対値）です。</li>
+        <li>10 進と 16 進の整数は丸めずに増減します（2^53 を超える値も）。16 進は <code>0x</code> と <code>0X</code> の書き方、桁数、英字の大文字・小文字を保ちます。小数は 1 ずつ増減します。</li>
+        <li>空欄は 0 から始めます。<code>'A'</code> や <code>1|2|3</code> のように数でない値では何もしません。</li>
+      </ul>
+    </div>
+  </div>
+
   <h3 id="variants-panel">仕向（初期値と入力・監視の構成）</h3>
   <div class="split side">
     <div><div class="frame"><img src="docs/guide/variants_panel.png" alt="右側の仕向パネル。仕向の選択欄、追加・名前変更・削除・CSV から取り込み、初期化の値の表" loading="lazy"></div></div>
     <div style="--c:var(--ch4)">
       <p style="font-size:14px;color:var(--muted);margin-bottom:12px">テスト CSV の <code>#InitWheneverCall</code> などで書いている初期化の値を、仕向（出荷先）ごとに登録しておき、ライブモードでも入れられます。</p>
       <ol class="steps">
-        <li><span>右の<b>仕向</b>で <kbd class="kbd">追加</kbd> を押して名前を付けるか、<kbd class="kbd">CSV から取り込み</kbd> でテスト CSV の <code>#Init...</code> の行から作ります。</span></li>
+        <li><span>右の<b>仕向</b>の見出しを押して開き、<kbd class="kbd">追加</kbd> を押して名前を付けるか、<kbd class="kbd">CSV から取り込み</kbd> でテスト CSV の <code>#Init...</code> の行から作ります。</span></li>
         <li><span>「変数名で検索」から変数を足し、値と書き方（<b>最初だけ</b>／<b>毎回</b>）を決めます。</span></li>
         <li><span>使う仕向を選び、<kbd class="kbd">リセットして反映</kbd> を押します。</span></li>
       </ol>
       <ul>
+        <li>右の「仕向」の節は既定でたたんであり、見出しに「仕向: EU」のように選んでいる仕向（選んでいなければ「仕向: 選択なし」）が出ます。見出しを押すと開きます。仕向を選んでいないときや仕向ファイルを読めなかったときは、見出しに警告の印が出ます（マウスを置くと文言が出ます）。</li>
         <li>仕向を選ぶと、その仕向の入力パネルと監視一覧に切り替わります。初めて選ぶ仕向は今の構成を引き継ぎ、「選択なし」に戻すとブラウザに保存した構成に戻ります。</li>
         <li>仕向を選んだ状態で入力パネルや監視一覧を変えると、連続操作をまとめて約 0.5 秒後に仕向ファイルへ自動保存します。未保存の初期値の変更も一緒に保存されます。初期値だけを変えたときは <kbd class="kbd">ファイルに保存</kbd> を押します。</li>
         <li>同名の仕向に CSV を取り込んでも、入力パネルと監視一覧は引き継ぎます。仕向ファイルの読み込みに失敗した場合は、自動保存を止めます。</li>
-        <li>古い <code>sim_gui.html</code> で同じ仕向ファイルを保存すると、仕向ごとの入力パネルと監視一覧（<code>inputs</code>・<code>watch</code>）が消えます。</li>
+        <li>古い <code>sim_gui.html</code> で同じ仕向ファイルを保存すると、仕向ごとの入力パネルと監視一覧（<code>inputs</code>・<code>watch</code>）が消えます。入力カードの「生」の設定（<code>raw</code>）がない古い <code>sim_gui.html</code> で入力パネルを保存し直すと（仕向ファイルでもブラウザでも）、<code>raw</code> が消えて物理値での入力に戻ります。スライダーの最小・最大・刻みは生の値の単位のまま残るので、直してください。</li>
       </ul>
       <div class="callout" style="--c:var(--ch1)"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l10 18H2z"/><path d="M12 10v5M12 18v.5"/></svg><span>仕向を選んでいないと初期化の値を書かないので、入力が効かないことがあります。そのときは上のバーに「仕向が選ばれていません」と出ます。選んだ仕向は <code>sim.cfg</code> と同じフォルダの <code>sim_gui_variants.json</code> に保存され、次に起動したときも使われます。</span></div>
     </div>

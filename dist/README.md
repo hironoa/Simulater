@@ -18,11 +18,11 @@
 
 | 項目 | 内容 |
 | --- | --- |
-| ビルド元 | `sim.exe` は `c738b98`（PR #71）のまま。`sim_gui.html` だけ `0b8ce44` のもの（実行中も計測表の Hov 列にマウス位置の時刻と値を出す変更と、換算のない小数を有効 7 桁に丸める変更。C のソースは変えていないので `sim.exe` は作り直していない） |
-| ビルドした日 | `sim.exe` は 2026-11-20、`sim_gui.html` は 2026-12-09 |
+| ビルド元 | `sim.exe` は `c738b98`（PR #71）のまま。`sim_gui.html` だけ `5fb9772` のもの（入力カードの並びの整理、物理値と生の値の入力の切り替え、数値の欄の ↑↓ での増減、仕向の節を既定でたたむ変更。C のソースは変えていないので `sim.exe` は作り直していない） |
+| ビルドした日 | `sim.exe` は 2026-11-20、`sim_gui.html` は 2026-12-16 |
 | ビルド方法 | この Windows PC で `tools\build_dist.bat`（WinLibs の MinGW-w64 gcc 16.2.0、x86_64、posix-seh、UCRT。`build.bat` の `CC=gcc`）を実行して作った。`sim_gui.html` は Mac の `npm run build`（`gui/dist/sim_gui.html`）の写し |
 | 依存する DLL | Windows 標準のものだけ（KERNEL32、SHELL32、WS2_32、UCRT）。MinGW の DLL は要らない |
-| 確認 | 同じソースで、Windows の `tests\run_tests.bat`（`CC=gcc`、clang 18.1.8 を PATH に）928 件がすべて成功。GUI の `npx vitest run` 420 件と `npx tsc --noEmit` が成功し、模擬サーバ（`npm run mock`）で、監視中の `s_tick` と同じ変数の `drv.c/s_tick` を含むテスト CSV を再生しても、信号設定・計測表・変数モニタが `s_tick` の 1 行のままであることを確かめた。`sim.exe` は起動して使い方の表示が出ることだけを確かめた。`sim_gui.html` の差し替えでは、GUI の `npm test` 464 件と `npm run lint` が成功し、模擬サーバ（`npm run mock`）で、実行中の波形にマウスを置くと計測表の Hov 列に縦線と同じ時刻と値が出ること、波形が流れる間も更新されること、マウスを外すと `-` に戻ること、一時停止して再開したあとも Hov が出ること、float の値が有効 7 桁（`-18.73813`）で出ることを確かめた |
+| 確認 | 同じソースで、Windows の `tests\run_tests.bat`（`CC=gcc`、clang 18.1.8 を PATH に）928 件がすべて成功。GUI の `npx vitest run` 420 件と `npx tsc --noEmit` が成功し、模擬サーバ（`npm run mock`）で、監視中の `s_tick` と同じ変数の `drv.c/s_tick` を含むテスト CSV を再生しても、信号設定・計測表・変数モニタが `s_tick` の 1 行のままであることを確かめた。`sim.exe` は起動して使い方の表示が出ることだけを確かめた。`sim_gui.html` の差し替えでは、GUI の `npm test` 464 件と `npm run lint` が成功し、模擬サーバ（`npm run mock`）で、実行中の波形にマウスを置くと計測表の Hov 列に縦線と同じ時刻と値が出ること、波形が流れる間も更新されること、マウスを外すと `-` に戻ること、一時停止して再開したあとも Hov が出ること、float の値が有効 7 桁（`-18.73813`）で出ることを確かめた。入力カードの整理の差し替えでは、GUI の `npm test` 480 件と `npm run lint` が成功し、模擬サーバ（`npm run mock`）を Chrome で操作して、現在値が「現在 25.1 ℃ (651)」の形で出ること、「物理 \| 生」の切り替えで欄とスライダーの範囲が換算されて仕向ファイルに保存されること、↑↓ で欄の値だけが増減して書き込まれないこと、仕向の節が既定でたたまれることなど 25 件を確かめた |
 
 普段の配布物は CI（GitHub Actions の `windows` ジョブの成果物 `sim-windows-x64`）が作ります。
 このフォルダは、CI を使えなかったときの代わりに置いたものです。ソースを変えても自動では作り直されないので、

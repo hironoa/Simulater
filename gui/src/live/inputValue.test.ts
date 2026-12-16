@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   physicalInputValue, physicalInputText, buttonRestoreValue, cellNumber, dropPending, holdInputValue, inputValue, mayBeRounded, numberInputValue, restoreHoldText,
-  upsertPending, type InputValue,
+  upsertPending, convertSliderRange, stepNumberText, type InputValue,
 } from "./inputValue";
 
 describe("cellNumber", () => {
@@ -164,5 +164,68 @@ describe("物理値入力と表示", () => {
     expect(physicalInputValue("1", { lsb: 0, offset: 0 }, "int")).toBeNull();
     expect(physicalInputValue("90071992547409930", conversion, "int")).toBeNull();
     expect(physicalInputValue("1", conversion, "struct")).toBeNull();
+  });
+});
+
+describe("convertSliderRange", () => {
+  it("lsb 0.1・offset -40 の物理値の範囲を生の値にし、戻すと元に戻る", () => {
+    const conv = { lsb: 0.1, offset: -40 };
+    const raw = convertSliderRange({ min: -40, max: 60, step: 0.5 }, conv, true);
+    expect(raw).toEqual({ min: 0, max: 1000, step: 5 });
+    expect(convertSliderRange(raw, conv, false)).toEqual({ min: -40, max: 60, step: 0.5 });
+    // 十進小数の誤差を残さない（0.1 * 3 = 0.30000000000000004 にしない）
+    expect(convertSliderRange({ min: 3, max: 7, step: 1 }, { lsb: 0.1, offset: 0 }, false)).toEqual({ min: 0.3, max: 0.7, step: 0.1 });
+  });
+  it("lsb が負なら最小と最大を入れ替え、刻みは |lsb| で換算する", () => {
+    const conv = { lsb: -2, offset: 10 };
+    const raw = convertSliderRange({ min: 0, max: 100, step: 4 }, conv, true);
+    expect(raw).toEqual({ min: -45, max: 5, step: 2 });
+    expect(convertSliderRange(raw, conv, false)).toEqual({ min: 0, max: 100, step: 4 });
+  });
+  it("16 桁の安全整数の最小・最大は、切り替えても変わらない", () => {
+    const range = { min: -1000000000000001, max: 1000000000000001, step: 1 };
+    expect(convertSliderRange(range, { lsb: 1, offset: 2 }, true)).toEqual({ min: -1000000000000003, max: 999999999999999, step: 1 });
+    expect(convertSliderRange(range, { lsb: 1, offset: 0 }, false)).toEqual(range);
+  });
+  it("刻みが 0 以下や非有限になるときは元の刻みのまま", () => {
+    expect(convertSliderRange({ min: 0, max: 1, step: 1e-200 }, { lsb: 1e-200, offset: 0 }, false).step).toBe(1e-200);
+    expect(convertSliderRange({ min: 0, max: 1, step: 1 }, { lsb: 1e-320, offset: 0 }, true).step).toBe(1);
+  });
+});
+
+describe("stepNumberText", () => {
+  it("生の値の 10 進の整数は 1 ずつ増減し、2^53 を超えても丸めない", () => {
+    expect(stepNumberText("7", 1)).toBe("8");
+    expect(stepNumberText(" -1 ", 1)).toBe("0");
+    expect(stepNumberText("+5", -10)).toBe("-5");
+    expect(stepNumberText("9007199254740993", 1)).toBe("9007199254740994");
+  });
+  it("16 進は書き方・桁数・大文字小文字を保つ", () => {
+    expect(stepNumberText("0x1F4", 1)).toBe("0x1F5");
+    expect(stepNumberText("0x00ff", 1)).toBe("0x0100");
+    expect(stepNumberText("0X0a", -1)).toBe("0X09");
+    expect(stepNumberText("0x0", -1)).toBe("-0x1");
+    expect(stepNumberText("-0x10", 10)).toBe("-0x06");
+    expect(stepNumberText("0x20000000000001", 1)).toBe("0x20000000000002");
+  });
+  it("小数は 1 ずつ増減して誤差を残さず、空欄は 0 から始める", () => {
+    expect(stepNumberText("1.5", 1)).toBe("2.5");
+    expect(stepNumberText("0.1", 10)).toBe("10.1");
+    expect(stepNumberText("", 1)).toBe("1");
+    expect(stepNumberText("  ", -10)).toBe("-10");
+  });
+  it("文字や複数の値など、増減できないものは null", () => {
+    expect(stepNumberText("'A'", 1)).toBeNull();
+    expect(stepNumberText("1|2|3", 1)).toBeNull();
+    expect(stepNumberText("abc", 1)).toBeNull();
+  });
+  it("物理値は |lsb| ずつ増減し、↑ は必ず表示の値が増える", () => {
+    expect(stepNumberText("25.1", 1, 0.1)).toBe("25.2");
+    expect(stepNumberText("25.1", -10, 0.1)).toBe("24.1");
+    expect(stepNumberText("0.3", 1, -0.1)).toBe("0.4");
+    expect(stepNumberText("", 1, 0.5)).toBe("0.5");
+    expect(stepNumberText("abc", 1, 0.1)).toBeNull();
+    // 16 桁の安全整数を 15 桁に丸めない（↑ で値が減らない）
+    expect(stepNumberText("1000000000000001", 1, 2)).toBe("1000000000000003");
   });
 });

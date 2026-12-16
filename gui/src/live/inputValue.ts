@@ -171,3 +171,65 @@ export function roundHalfAway(x: number): number {
   const nearHalf = a < 2 ** 40 && Math.abs(a - f - 0.5) <= Math.max(a, 1) * Number.EPSILON * 2;
   return Math.sign(x) * (nearHalf ? f + 1 : Math.round(a));
 }
+
+/**
+ * 十進小数の計算誤差（0.1 + 0.2 → 0.30000000000000004）を残さないよう 15 桁に整える。
+ * 安全整数はそのまま返す（16 桁の整数を 15 桁に丸めると、↑ で値が減ったり、切り替えだけで範囲が変わったりする）。
+ */
+const tidy = (x: number) => Number.isSafeInteger(x) ? x : Number(x.toPrecision(15));
+
+/**
+ * スライダの最小・最大・刻み（表示の単位で持つ）を、物理値と生の値の入力を切り替えたときに換算し直す。
+ * toRaw が true なら物理値 → 生の値、false なら生の値 → 物理値。
+ * lsb が負で大小が入れ替わったら最小と最大を入れ替える。刻みが 0 以下や非有限になるときは元の刻みのまま。
+ */
+export function convertSliderRange(
+  range: { min: number; max: number; step: number },
+  conversion: { lsb: number; offset: number },
+  toRaw: boolean,
+): { min: number; max: number; step: number } {
+  const { lsb, offset } = conversion;
+  const convert = (v: number) => tidy(toRaw ? (v - offset) / lsb : v * lsb + offset);
+  const a = convert(range.min), b = convert(range.max);
+  const step = tidy(toRaw ? range.step / Math.abs(lsb) : range.step * Math.abs(lsb));
+  // 換算できない（lsb が非有限など）ときは最小・最大を変えない
+  const ok = Number.isFinite(a) && Number.isFinite(b);
+  return {
+    min: ok ? Math.min(a, b) : range.min, max: ok ? Math.max(a, b) : range.max,
+    step: Number.isFinite(step) && step > 0 ? step : range.step,
+  };
+}
+
+/**
+ * 数値入力欄で ↑↓ を押したときに、欄の値を count（↑ は +1、↓ は -1。Shift は 10 倍）だけ増減した文字列を返す。
+ * 増減できなければ null（欄はそのまま）。前後の空白は除き、空欄は 0 から始める。
+ * - 生の値（physicalStep なし）: 刻みは 1。10 進・16 進の整数は BigInt で計算する（2^53 を超えても丸めない）。
+ *   16 進は 0x / 0X の書き方、桁数（足りなければ 0 で埋める）、英字の大文字・小文字を保つ。
+ *   小数は 1 ずつ増減する。'A' や 1|2|3 などは null。
+ * - 物理値（physicalStep あり）: 刻みは physicalStep（生の値 1 つ分 = |lsb|）。数でなければ null。
+ */
+export function stepNumberText(text: string, count: number, physicalStep?: number): string | null {
+  const t = text.trim();
+  if (physicalStep !== undefined) {
+    const v = t ? Number(t) : 0;
+    if (!Number.isFinite(v)) return null;
+    const next = tidy(v + count * Math.abs(physicalStep));
+    return Number.isFinite(next) ? String(next) : null;
+  }
+  if (!t) return String(count);
+  if (/^[-+]?\d+$/.test(t)) return String(BigInt(t) + BigInt(count));
+  const hex = /^([-+]?)(0x)([0-9a-f]+)$/i.exec(t);
+  if (hex) {
+    const [, sign, prefix, digits] = hex;
+    const value = (sign === "-" ? -BigInt("0x" + digits) : BigInt("0x" + digits)) + BigInt(count);
+    const negative = value < BigInt(0);
+    let body = (negative ? -value : value).toString(16).padStart(digits.length, "0");
+    if (/[A-F]/.test(digits)) body = body.toUpperCase();
+    return `${negative ? "-" : ""}${prefix}${body}`;
+  }
+  if (/^[-+]?(\d+\.?\d*|\.\d+)(e[-+]?\d+)?$/i.test(t)) {
+    const next = tidy(Number(t) + count);
+    return Number.isFinite(next) ? String(next) : null;
+  }
+  return null;
+}

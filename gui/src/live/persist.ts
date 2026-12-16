@@ -22,6 +22,11 @@ export interface InputItem {
    * 書き込めたとき・入力に追加し直したときに監視へ戻す。省略は監視する。
    */
   monitor?: boolean;
+  /**
+   * true なら、換算（lsb・offset）のある信号でも生の値で入力する。省略は物理値で入力する。
+   * カードごとの設定で、ツールバーの「値: 物理 / 生値」とは連動しない。
+   */
+  raw?: boolean;
 }
 
 export interface WatchItem {
@@ -72,6 +77,7 @@ export function sanitizeInputs(raw: unknown, keepPending = false): InputItem[] {
     else if (typeof it.value === "string" && it.value.trim() && !/[\r\n]/.test(it.value)) item.value = it.value.trim();
     if (keepPending && it.holdPending === true && item.hold && item.value === undefined) item.holdPending = true;
     if (it.monitor === false) item.monitor = false;
+    if (it.raw === true) item.raw = true;
     return [item];
   });
 }
