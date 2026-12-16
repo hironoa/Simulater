@@ -182,6 +182,11 @@ describe("convertSliderRange", () => {
     expect(raw).toEqual({ min: -45, max: 5, step: 2 });
     expect(convertSliderRange(raw, conv, false)).toEqual({ min: 0, max: 100, step: 4 });
   });
+  it("16 桁の安全整数の最小・最大は、切り替えても変わらない", () => {
+    const range = { min: -1000000000000001, max: 1000000000000001, step: 1 };
+    expect(convertSliderRange(range, { lsb: 1, offset: 2 }, true)).toEqual({ min: -1000000000000003, max: 999999999999999, step: 1 });
+    expect(convertSliderRange(range, { lsb: 1, offset: 0 }, false)).toEqual(range);
+  });
   it("刻みが 0 以下や非有限になるときは元の刻みのまま", () => {
     expect(convertSliderRange({ min: 0, max: 1, step: 1e-200 }, { lsb: 1e-200, offset: 0 }, false).step).toBe(1e-200);
     expect(convertSliderRange({ min: 0, max: 1, step: 1 }, { lsb: 1e-320, offset: 0 }, true).step).toBe(1);
@@ -220,5 +225,7 @@ describe("stepNumberText", () => {
     expect(stepNumberText("0.3", 1, -0.1)).toBe("0.4");
     expect(stepNumberText("", 1, 0.5)).toBe("0.5");
     expect(stepNumberText("abc", 1, 0.1)).toBeNull();
+    // 16 桁の安全整数を 15 桁に丸めない（↑ で値が減らない）
+    expect(stepNumberText("1000000000000001", 1, 2)).toBe("1000000000000003");
   });
 });

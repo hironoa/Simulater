@@ -28,4 +28,9 @@ describe("右パネルの仕向の節", () => {
     html = renderToStaticMarkup(createElement(LivePanel));
     expect(html).toContain('title="読めません（自動保存しません）"');
   });
+  it("初期化の値の反映や自動保存に失敗したとき（errors）も見出しに警告の印を出す", () => {
+    Object.assign(initial, { doc: doc("EU"), loaded: true, errors: { "": "反映できませんでした", g_mode: "書けない値です", empty: "" } });
+    const html = renderToStaticMarkup(createElement(LivePanel));
+    expect(html).toContain('title="反映できませんでした\ng_mode: 書けない値です"');
+  });
 });

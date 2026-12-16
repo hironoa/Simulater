@@ -28,7 +28,11 @@ function VariantsTitle() {
   const selected = useVariantsStore(s => s.doc.selected);
   const error = useVariantsStore(s => s.error);
   const warning = useVariantsStore(variantWarning);
-  const alert = [warning, error && `${error}（自動保存しません）`].filter(Boolean).join("\n");
+  const errors = useVariantsStore(s => s.errors);
+  // 反映・自動保存のエラー（errors）は、たたんだ VariantsPanel の中にしか出ないので見出しにも出す。
+  // 全体のエラー（キーが空）はそのまま、行ごとのエラーは VariantsPanel が行の名前の下に出すのに合わせて名前を添える
+  const applyErrors = Object.entries(errors).filter(([, message]) => message).map(([name, message]) => name ? `${name}: ${message}` : message);
+  const alert = [warning, error && `${error}（自動保存しません）`, ...applyErrors].filter(Boolean).join("\n");
   return (
     <>
       仕向: {selected || "選択なし"}

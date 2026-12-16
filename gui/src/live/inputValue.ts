@@ -172,8 +172,11 @@ export function roundHalfAway(x: number): number {
   return Math.sign(x) * (nearHalf ? f + 1 : Math.round(a));
 }
 
-/** 十進小数の計算誤差（0.1 + 0.2 → 0.30000000000000004）を残さないよう 15 桁に整える。 */
-const tidy = (x: number) => Number(x.toPrecision(15));
+/**
+ * 十進小数の計算誤差（0.1 + 0.2 → 0.30000000000000004）を残さないよう 15 桁に整える。
+ * 安全整数はそのまま返す（16 桁の整数を 15 桁に丸めると、↑ で値が減ったり、切り替えだけで範囲が変わったりする）。
+ */
+const tidy = (x: number) => Number.isSafeInteger(x) ? x : Number(x.toPrecision(15));
 
 /**
  * スライダの最小・最大・刻み（表示の単位で持つ）を、物理値と生の値の入力を切り替えたときに換算し直す。
