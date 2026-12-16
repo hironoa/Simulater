@@ -9,7 +9,8 @@ import type { InputItem, InputWidget } from "../../live/persist";
 import { SymbolSearch } from "./SymbolSearch";
 import { formatValue, ROUNDED_MARK, ROUNDED_TITLE } from "../../live/format";
 import {
-  physicalInputText, buttonRestoreValue, cellNumber, holdInputValue, inputValue, mayBeRounded, numberInputValue, type InputValue,
+  physicalInputText, buttonRestoreValue, cellNumber, convertSliderRange, holdInputValue, inputValue, mayBeRounded, numberInputValue,
+  stepNumberText, type InputValue,
 } from "../../live/inputValue";
 import { cn, getConversion } from "../../utils/helpers";
 import { mappingToRows } from "../../utils/stateNames";
@@ -50,7 +51,10 @@ function InputCard({ item, names, current, pending, held, base }: InputCardProps
   const { lsb, offset, unit, mapping } = useWaveformStore(useShallow(s => ({
     ...getConversion(series, s.lsbMapping, s.offsetMapping), unit: s.unitMapping[series], mapping: s.modeMapping[series],
   })));
-  const physical = (item.widget === "number" || item.widget === "slider") && (lsb !== 1 || offset !== 0);
+  // 換算のある信号（数値・スライダで lsb・offset が既定でない）。現在値はいつも「物理値 (生の値)」で出し、物理 | 生 の切り替えを出す
+  const converted = (item.widget === "number" || item.widget === "slider") && (lsb !== 1 || offset !== 0);
+  // 物理値で入力中（換算があり、生の値での入力に切り替えていない）。欄・スライダの値と書き込みの経路はこれに従う
+  const physical = converted && !item.raw;
   const display = (value: number | string | null | undefined) => physical ? physicalInputText(value, { lsb, offset }) : value == null ? "—" : String(value);
   const states = useMemo(() => mappingToRows(mapping), [mapping]);
   // 数値入力は書いた文字列のまま持つ（Number に通すと 2^53 を超える整数が丸まる）
@@ -83,11 +87,12 @@ function InputCard({ item, names, current, pending, held, base }: InputCardProps
     if (textRef.current && document.activeElement === textRef.current) return;
     setText(physical ? physicalInputText(shown, { lsb, offset }) : shown);
   }, [shown, physical, lsb, offset]);
-  // 換算やウィジェットが変わったら生の値から表示し直す。サーバの反映待ち・固定の値があれば、保存した値より優先する
-  // （別のタブで固定値を変えたあとに開き直したとき、古い保存値で欄を戻さないため）
+  // 換算やウィジェット、入力の向き（物理値 / 生の値）が変わったら生の値から表示し直す。サーバの反映待ち・固定の値があれば、保存した値より優先する
+  // （別のタブで固定値を変えたあとに開き直したとき、古い保存値で欄を戻さないため）。
+  // 元にする値が無ければ欄を空にする（単位が変わった欄に、前の単位で書いた数字を残さない）
   useEffect(() => {
     const source = shown ?? item.value;
-    if (source === undefined) return;
+    if (source === undefined) { setText(""); return; }
     const shownValue = physical ? physicalInputText(source, { lsb, offset }) : String(source);
     setText(shownValue);
     const n = cellNumber(shownValue);
@@ -133,6 +138,20 @@ function InputCard({ item, names, current, pending, held, base }: InputCardProps
     }
   };
 
+  // 物理値と生の値の入力を切り替える。スライダの最小・最大・刻みは表示の単位で持つので、換算し直して一緒に保存する。
+  // 欄とスライダの値は、上の「換算やウィジェットが変わったら」の effect が生の値から表示し直す
+  const switchRaw = (raw: boolean) => {
+    if (raw === !!item.raw) return;
+    live.updateInput(item.name, { raw: raw || undefined, ...convertSliderRange(item, { lsb, offset }, raw) });
+  };
+  // ↑↓ で欄の値を増減する（Shift で 10 倍）。押し間違いで値が入らないよう、書き込みは Enter か「書込」のまま
+  const stepText = (e: React.KeyboardEvent<HTMLInputElement>) => {
+    if (e.key !== "ArrowUp" && e.key !== "ArrowDown") return;
+    e.preventDefault();
+    const next = stepNumberText(text, (e.key === "ArrowUp" ? 1 : -1) * (e.shiftKey ? 10 : 1), physical ? Math.abs(lsb) : undefined);
+    if (next !== null) setText(next);
+  };
+
   const button = useMemo(() => createMomentaryButton({
     restoreValue: () => buttonRestoreValue(live.inputBaseValue(item.name)),
     write: () => {
@@ -164,24 +183,26 @@ function InputCard({ item, names, current, pending, held, base }: InputCardProps
   // トグルは反映待ち → 固定 → 現在値 を元に反転する（停止中に続けて押しても、書いた値を元に反転する）
   const on = (base.value ?? 0) !== 0;
   const unmonitored = item.monitor === false;
+  const unmonitoredTitle = unmonitored ? "今の対象関数では解決できないため監視から外れています。書き込めると監視に戻ります" : undefined;
+  // 現在値。換算のある信号は、入力の切り替えによらず「物理値 単位 (生の値)」で出す。丸めの印は生の値に付ける
+  const known = !unmonitored && current != null;
+  const rounded = known && mayBeRounded(current) && <span title={ROUNDED_TITLE}>{ROUNDED_MARK}</span>;
+  const currentShown = !known ? "現在 —"
+    : converted ? <>{`現在 ${physicalInputText(current, { lsb, offset })}${unit ? ` ${unit}` : ""} (${formatValue(current, "dec")}`}{rounded})</>
+      : <>{`現在 ${formatValue(current, "dec")}`}{rounded}</>;
+  // 反映待ちのバッジ。値は入力欄と同じ単位（物理値で入力中なら物理値と単位）
+  const pendingBadge = pending !== undefined && (
+    <span className="font-mono text-[11px] px-1 rounded bg-sky-100 text-sky-800 dark:bg-sky-900/50 dark:text-sky-200 truncate max-w-[9rem] shrink-0"
+      title={`次のステップの開始時にメモリへ書き込みます。生の値: ${pending}`}>
+      反映待ち {display(pending)}{physical && unit ? ` ${unit}` : ""}
+    </span>
+  );
 
   return (
     <div ref={setNodeRef} style={{ transform: CSS.Transform.toString(transform), transition }} className="rounded border border-gray-200 dark:border-slate-700 p-1.5 flex flex-col gap-1 bg-white dark:bg-slate-800">
       <div className="flex items-center gap-1">
         <button ref={setActivatorNodeRef} {...attributes} {...listeners} className="cursor-grab touch-none text-gray-400" title="ドラッグで並べ替え" aria-label={`${item.name} を並べ替え`}><GripVertical size={14} /></button>
         <span className="font-mono text-xs font-bold truncate flex-1" title={item.name}>{displaySignalName(item.name, names)}</span>
-        {physical && <span className="text-[10px] text-blue-600" title={`生の値: 現在 ${current ?? "—"} / 反映待ち ${pending ?? "—"} / 固定 ${held ?? "—"}`}>物理値</span>}
-        <span className="font-mono text-xs text-gray-500 dark:text-gray-400"
-          title={unmonitored ? "今の対象関数では解決できないため監視から外れています。書き込めると監視に戻ります" : "現在値"}>
-          = {unmonitored ? "—" : physical ? display(current) : formatValue(current, "dec")}
-          {!unmonitored && mayBeRounded(current) && <span title={ROUNDED_TITLE}>{ROUNDED_MARK}</span>}
-        </span>
-        {pending !== undefined && (
-          <span className="font-mono text-[11px] px-1 rounded bg-sky-100 text-sky-800 dark:bg-sky-900/50 dark:text-sky-200 truncate max-w-[9rem]"
-            title={`次のステップの開始時にメモリへ書き込みます。生の値: ${pending}`}>
-            反映待ち: {display(pending)}
-          </span>
-        )}
         <select className={cn(field, "text-[11px]")} value={item.widget} onChange={(e) => live.updateInput(item.name, { widget: e.target.value as InputWidget })}>
           {[...WIDGETS, ...(states.length || item.widget === "state" ? [{ value: "state" as const, label: "状態" }] : [])].map((w) => <option key={w.value} value={w.value}>{w.label}</option>)}
         </select>
@@ -198,13 +219,30 @@ function InputCard({ item, names, current, pending, held, base }: InputCardProps
               void live.setHold(item.name, !item.hold, item.hold ? undefined : holdInputValue(item.widget, text, slider, base));
             }
           }}>
-          {item.hold ? <Lock size={11} /> : <Unlock size={11} />}固定
+          {item.hold ? <Lock size={11} /> : <Unlock size={11} />}{item.hold ? "固定中" : "固定"}
         </button>
         <button className="text-gray-400 hover:text-red-500" title="入力から外す" onClick={() => live.removeInput(item.name)}><X size={13} /></button>
       </div>
 
       {item.holdPending && item.hold && held === undefined && <span className="text-[11px] text-amber-700 dark:text-amber-300">値を入れると固定します</span>}
-      {held !== undefined && <span className="text-[11px] text-amber-700 dark:text-amber-300" title={`生の値: ${held}`}>固定値: {display(held)}{physical && unit ? ` ${unit}` : ""}</span>}
+      {(item.widget === "number" || item.widget === "slider") && (
+        <div className="flex items-center gap-1 min-w-0">
+          <span className="font-mono text-xs text-gray-500 dark:text-gray-400 truncate" title={unmonitoredTitle ?? "現在値"}>
+            {currentShown}
+          </span>
+          {pendingBadge}
+          {converted && (
+            <div role="group" aria-label="入力の単位" className="ml-auto flex shrink-0 rounded border border-gray-300 dark:border-slate-600 overflow-hidden text-[10px]">
+              <button aria-pressed={physical} title="物理値で入力します"
+                className={cn("px-1.5", physical ? "bg-blue-500 text-white" : "text-gray-500 dark:text-gray-400")}
+                onClick={() => switchRaw(false)}>物理</button>
+              <button aria-pressed={!physical} title="生の値で入力します"
+                className={cn("px-1.5 border-l border-gray-300 dark:border-slate-600", !physical ? "bg-orange-500 text-white" : "text-gray-500 dark:text-gray-400")}
+                onClick={() => switchRaw(true)}>生</button>
+            </div>
+          )}
+        </div>
+      )}
       {item.widget === "state" && (() => {
         const cur = base.value ?? cellNumber(item.value);
         // まだ値を書いていない固定のカードは「選んでください」を選んだ状態にする。
@@ -224,8 +262,8 @@ function InputCard({ item, names, current, pending, held, base }: InputCardProps
         <div className="flex items-center gap-1">
           <input ref={textRef} className={cn(field, "flex-1 font-mono")} value={text} placeholder={physical ? "物理値" : "値（テスト CSV のセルと同じ書式）"}
             title={physical ? "物理値で入力します。整数型は生の値を四捨五入します" : "テスト CSV のセルと同じ書式（10 進、0x 16 進、負数、浮動小数、文字列、1|2|3）。書いた表記のまま送ります"}
-            onChange={(e) => setText(e.target.value)} onKeyDown={(e) => { if (e.key === "Enter") writeNumber(); }} />
-          {unit && <span className="text-xs">{unit}</span>}
+            onChange={(e) => setText(e.target.value)} onKeyDown={(e) => { if (e.key === "Enter") writeNumber(); else stepText(e); }} />
+          {unit && !(converted && item.raw) && <span className="text-xs">{unit}</span>}
           <button className="text-xs px-2 py-0.5 rounded bg-blue-500 text-white hover:bg-blue-600" onClick={writeNumber}>書込</button>
         </div>
       )}
@@ -240,7 +278,6 @@ function InputCard({ item, names, current, pending, held, base }: InputCardProps
             onChange={(e) => live.updateInput(item.name, { max: Number(e.target.value) })} />
           <input type="number" className={cn(field, "w-12")} value={item.step} title="刻み" min={0}
             onChange={(e) => { const v = Number(e.target.value); if (v > 0) live.updateInput(item.name, { step: v }); }} />
-          <span className="font-mono text-xs w-12 text-right">{slider}{unit ? ` ${unit}` : ""}</span>
         </div>
       )}
 
@@ -251,7 +288,10 @@ function InputCard({ item, names, current, pending, held, base }: InputCardProps
             onClick={() => void live.write(item.name, on ? 0 : 1)}>
             <span className={cn("absolute top-0.5 w-4 h-4 rounded-full bg-white shadow transition-all", on ? "left-5" : "left-0.5")} />
           </button>
-          <span className="text-xs">{on ? "1（ON）" : "0（OFF）"}</span>
+          <span className="font-mono text-xs text-gray-500 dark:text-gray-400" title={unmonitoredTitle ?? "現在値"}>
+            {!known ? "現在 —" : <>{`現在 ${formatValue(current, "dec")}`}{rounded}{current !== 0 ? "（ON）" : "（OFF）"}</>}
+          </span>
+          {pendingBadge}
         </div>
       )}
 

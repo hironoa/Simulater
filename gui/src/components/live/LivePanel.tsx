@@ -1,12 +1,15 @@
 import React, { useState } from "react";
-import { ChevronDown, ChevronRight, PanelRightClose, PanelRightOpen } from "lucide-react";
+import { AlertTriangle, ChevronDown, ChevronRight, PanelRightClose, PanelRightOpen } from "lucide-react";
 import { VariantsPanel } from "./VariantsPanel";
 import { InputPanel } from "./InputPanel";
 import { VariableMonitor } from "./VariableMonitor";
 import { cn } from "../../utils/helpers";
+import { useVariantsStore, variantWarning } from "../../live/variantsStore";
 
-function Section({ title, children, keepMounted = false }: { title: string; children: React.ReactNode; keepMounted?: boolean }) {
-  const [open, setOpen] = useState(true);
+function Section({ title, children, keepMounted = false, defaultOpen = true }: {
+  title: React.ReactNode; children: React.ReactNode; keepMounted?: boolean; defaultOpen?: boolean;
+}) {
+  const [open, setOpen] = useState(defaultOpen);
   return (
     <div className="border-b border-gray-200 dark:border-slate-700">
       <button className="w-full flex items-center gap-1 px-2 py-1.5 text-xs font-bold text-gray-700 dark:text-gray-200 bg-gray-100 dark:bg-slate-700/60 hover:bg-gray-200 dark:hover:bg-slate-700"
@@ -15,6 +18,22 @@ function Section({ title, children, keepMounted = false }: { title: string; chil
       </button>
       {(open || keepMounted) && <div className="p-2" hidden={!open}>{children}</div>}
     </div>
+  );
+}
+
+/**
+ * 仕向の節の見出し。節は既定でたたむので、選んでいる仕向と警告（仕向を選んでいない・仕向ファイルを読めない）を見出しに出す。
+ */
+function VariantsTitle() {
+  const selected = useVariantsStore(s => s.doc.selected);
+  const error = useVariantsStore(s => s.error);
+  const warning = useVariantsStore(variantWarning);
+  const alert = [warning, error && `${error}（自動保存しません）`].filter(Boolean).join("\n");
+  return (
+    <>
+      仕向: {selected || "選択なし"}
+      {alert && <span role="img" className="flex text-amber-600 dark:text-amber-400" title={alert} aria-label={alert}><AlertTriangle size={13} /></span>}
+    </>
   );
 }
 
@@ -31,7 +50,7 @@ export function LivePanel() {
       </button>
       {(
         <div className="flex-1 overflow-auto" hidden={!open}>
-          <Section title="仕向" keepMounted><VariantsPanel /></Section>
+          <Section title={<VariantsTitle />} keepMounted defaultOpen={false}><VariantsPanel /></Section>
           <Section title="入力パネル"><InputPanel /></Section>
           <Section title="変数モニタ"><VariableMonitor /></Section>
         </div>

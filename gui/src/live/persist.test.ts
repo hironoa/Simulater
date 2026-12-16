@@ -45,6 +45,18 @@ describe("構成の保存と復元", () => {
     expect(got.inputs.map((i) => i.monitor)).toEqual([false, undefined]);
   });
 
+  it("生の値で入力する設定（raw: true）を保存して読み戻す。true 以外と古い保存内容（raw なし）は物理値で入力する", () => {
+    const s = new MemoryStorage();
+    const layout = {
+      inputs: [{ name: "temperature", widget: "number" as const, min: 0, max: 100, step: 1, hold: false, raw: true }],
+      watch: [], windowSize: 2000, maxSamples: DEFAULT_LAYOUT.maxSamples,
+    };
+    saveLayout(layout, s);
+    expect(loadLayout(s)).toEqual(layout);
+    const got = sanitizeLayout({ inputs: [{ name: "a", raw: "yes" }, { name: "b", raw: false }, { name: "c" }] });
+    expect(got.inputs.map((i) => "raw" in i)).toEqual([false, false, false]);
+  });
+
   it("壊れた内容・重複・範囲外の値は直して読む", () => {
     const got = sanitizeLayout({
       inputs: [{ name: "a", widget: "???", step: -1 }, { name: "a" }, { nope: 1 }],
