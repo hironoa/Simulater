@@ -28,6 +28,20 @@ const WIDGETS: { value: InputWidget; label: string }[] = [
 
 const field = "px-1.5 py-0.5 text-xs rounded border border-gray-300 dark:border-slate-600 bg-white dark:bg-slate-900";
 
+// 元の値と刻みの小数桁をそろえて整数で計算し、十進小数の加減算で端数を残さない。
+function sliderStepValue(base: number, step: number, count: number): number {
+  const decimal = (value: number) => {
+    const [mantissa, exponent = "0"] = String(value).split("e");
+    const [whole, fraction = ""] = mantissa.split(".");
+    return { digits: BigInt(whole + fraction), places: fraction.length - Number(exponent) };
+  };
+  const from = decimal(base), increment = decimal(step);
+  const places = Math.max(from.places, increment.places);
+  const baseDigits = from.digits * (10n ** BigInt(places - from.places));
+  const stepDigits = increment.digits * (10n ** BigInt(places - increment.places));
+  return Number(`${baseDigits + stepDigits * BigInt(count)}e${-places}`);
+}
+
 export function SliderRow({ item, slider, unit, writeSlider }: {
   item: InputItem; slider: number; unit?: string; writeSlider: (value: number) => void;
 }) {
@@ -58,10 +72,15 @@ export function SliderRow({ item, slider, unit, writeSlider }: {
     };
   }, [open]);
 
+  const clamp = (value: number) => Math.min(item.max, Math.max(item.min, value));
+  const editedValue = () => {
+    const text = edited.current ? draft?.trim() : undefined;
+    const value = text ? Number(text) : NaN;
+    return Number.isFinite(value) ? value : null;
+  };
   const commit = (keepFocus: boolean) => {
-    const text = draft?.trim();
-    const n = text ? Number(text) : NaN;
-    const value = edited.current && Number.isFinite(n) ? Math.min(item.max, Math.max(item.min, n)) : null;
+    const input = editedValue();
+    const value = input === null ? null : clamp(input);
     edited.current = false;
     setDraft(keepFocus ? String(value ?? slider) : null);
     if (value !== null && value !== slider) writeSlider(value);
@@ -76,6 +95,17 @@ export function SliderRow({ item, slider, unit, writeSlider }: {
         onBlur={() => commit(false)}
         onKeyDown={e => {
           if (e.nativeEvent.isComposing) return;
+          if (e.key === "ArrowUp" || e.key === "ArrowDown") {
+            e.preventDefault();
+            const base = editedValue() ?? slider;
+            if (!Number.isFinite(base)) return;
+            const count = (e.key === "ArrowUp" ? 1 : -1) * (e.shiftKey ? 10 : 1);
+            const value = clamp(sliderStepValue(base, item.step, count));
+            edited.current = false;
+            setDraft(String(value));
+            if (value !== slider) writeSlider(value);
+            return;
+          }
           if (e.key === "Enter") { e.preventDefault(); commit(true); }
           if (e.key === "Escape") {
             e.preventDefault();

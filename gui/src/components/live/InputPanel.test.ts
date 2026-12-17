@@ -139,17 +139,17 @@ function findElement<Props>(node: ReactNode, label: string): ReactElement<Props>
   }
 }
 
-function sliderRow() {
+function sliderRow(range: Partial<Pick<InputItem, "min" | "max" | "step">> = {}, initialValue = 7) {
   const values: unknown[] = [];
   const writeSlider = vi.fn();
-  let slider = 7;
+  let slider = initialValue;
   return {
     writeSlider,
     received: (value: number) => { slider = value; },
     field<Props>(label: string) {
       hooks = { values, index: 0 };
       try {
-        const node = SliderRow({ item: item({ widget: "slider", step: 5 }), slider, writeSlider });
+        const node = SliderRow({ item: item({ widget: "slider", step: 5, ...range }), slider, writeSlider });
         return findElement<Props>(node, label)?.props;
       } finally {
         hooks = undefined;
@@ -163,10 +163,72 @@ type ValueField = Change & {
   value: string;
   onFocus: () => void;
   onBlur: () => void;
-  onKeyDown: (e: { key: string; nativeEvent: { isComposing: boolean }; preventDefault: () => void; currentTarget: { blur: () => void } }) => void;
+  onKeyDown: (e: { key: string; shiftKey?: boolean; nativeEvent: { isComposing: boolean }; preventDefault: () => void; currentTarget: { blur: () => void } }) => void;
 };
 
+function keyEvent(key: string, shiftKey = false, isComposing = false) {
+  return { key, shiftKey, nativeEvent: { isComposing }, preventDefault: vi.fn(), currentTarget: { blur: vi.fn() } };
+}
+
 describe("スライダの操作", () => {
+  it("↑↓ はフォーカスを保って続けて書き込み、Shift で刻みを 10 倍にする", () => {
+    const row = sliderRow();
+    const field = () => row.field<ValueField>("設定値")!;
+    field().onFocus();
+    const up = keyEvent("ArrowUp");
+    field().onKeyDown(up);
+    expect(up.preventDefault).toHaveBeenCalledOnce();
+    expect(up.currentTarget.blur).not.toHaveBeenCalled();
+    expect(field().value).toBe("12");
+    row.received(12);
+    field().onKeyDown(up);
+    expect(field().value).toBe("17");
+    row.received(17);
+    field().onKeyDown(keyEvent("ArrowDown"));
+    expect(field().value).toBe("12");
+    row.received(12);
+    field().onKeyDown(keyEvent("ArrowUp", true));
+    expect(field().value).toBe("62");
+    row.received(62);
+    field().onKeyDown(keyEvent("Enter"));
+    field().onBlur();
+    expect(row.writeSlider.mock.calls).toEqual([[12], [17], [12], [62]]);
+  });
+  it.each([["ArrowUp", 98, 100], ["ArrowDown", 2, 0]])(
+    "%s は範囲の端の %i から %i に丸め、端では再送しない", (key, start, limit) => {
+      const row = sliderRow({}, start);
+      const field = () => row.field<ValueField>("設定値")!;
+      field().onFocus();
+      field().onKeyDown(keyEvent(key));
+      expect(field().value).toBe(String(limit));
+      row.received(limit);
+      field().onKeyDown(keyEvent(key));
+      expect(row.writeSlider).toHaveBeenCalledExactlyOnceWith(limit);
+    },
+  );
+  it.each([["0.2", 0.3], ["0.25", 0.35], ["", 0.8], ["abc", 0.8]])(
+    "刻み 0.1 で編集中の %j から %s を書き込む", (draft, value) => {
+      const row = sliderRow({ step: 0.1 }, 0.7);
+      const field = () => row.field<ValueField>("設定値")!;
+      field().onFocus();
+      field().onChange({ target: { value: draft } });
+      field().onKeyDown(keyEvent("ArrowUp"));
+      expect(field().value).toBe(String(value));
+      expect(row.writeSlider).toHaveBeenCalledExactlyOnceWith(value);
+      field().onBlur();
+      expect(row.writeSlider).toHaveBeenCalledTimes(1);
+    },
+  );
+  it("IME の変換中は ↑↓ を処理しない", () => {
+    const row = sliderRow();
+    const field = () => row.field<ValueField>("設定値")!;
+    field().onFocus();
+    const up = keyEvent("ArrowUp", false, true);
+    field().onKeyDown(up);
+    expect(up.preventDefault).not.toHaveBeenCalled();
+    expect(field().value).toBe("7");
+    expect(row.writeSlider).not.toHaveBeenCalled();
+  });
   it.each([["12.3", 12.3], ["-2", 0], ["200", 100], ["abc", undefined], [" ", undefined], ["7", undefined]])(
     "設定値 %j を Enter で確定する", (text, written) => {
       const row = sliderRow();
