@@ -42,13 +42,14 @@ export function VariantsPanel() {
    * 仕向を選んだら、反映して、選択をファイルにも保存する（保存しないと、次の起動で選んでいない状態に戻る）。
    * 仕向ファイルを読めなかったときは、壊れたファイルを上書きしないよう保存しない。
    */
-  async function select(next: VariantsDoc, saveSelection = true) {
+  async function select(next: VariantsDoc, onSelected?: () => void) {
     setBusy(true);
     try {
       await api.setInit(next.variants.find(v => v.name === next.selected)?.values ?? []);
       setErrors({});
       await live.selectVariant(next);
-      if (saveSelection) await saveVariants(api, "selection");
+      onSelected?.();
+      await saveVariants(api, "selection");
     } catch (e) { setVariantsApplyError(e); }
     finally { setBusy(false); }
   }
@@ -56,13 +57,22 @@ export function VariantsPanel() {
   const update = (values: InitValue[]) => apply({ ...doc, variants: doc.variants.map(v => v.name === doc.selected ? { ...v, values } : v) });
   const rename = (adding: boolean) => {
     const name = window.prompt(adding ? "仕向の名前" : "新しい名前", adding ? "" : doc.selected)?.trim();
-    if (!name || (adding ? doc.variants.some(v => v.name === name) : names.includes(name))) return;
+    if (!name || (!adding && name === doc.selected)) return;
+    if (adding ? doc.variants.some(v => v.name === name) : names.includes(name)) {
+      setErrors({ "": `「${name}」という仕向がすでにあるので、その名前にはできません` });
+      return;
+    }
     if (adding) {
       void select({ ...doc, selected: name, variants: [...doc.variants, { name, values: [] }] });
     } else {
       void apply({ ...doc, selected: name, variants: doc.variants.map(v => v.name === doc.selected ? { ...v, name } : v) },
         () => useWaveformStore.getState().renameVariant(doc.selected, name));
     }
+  };
+  const remove = () => {
+    if (!current || !window.confirm(`仕向「${current.name}」を削除しますか？\n信号情報の、この仕向だけの設定も消えます。`)) return;
+    return select({ ...doc, selected: "", variants: doc.variants.filter(v => v !== current) },
+      () => useWaveformStore.getState().removeVariant(current.name));
   };
   return <div className="text-xs flex flex-col gap-2">
     {error && <p role="alert" className="text-red-500">{error}（自動保存しません）</p>}
@@ -74,7 +84,7 @@ export function VariantsPanel() {
     }}>
       <option value="">選択なし</option>{names.map(name => <option key={name}>{name}</option>)}
     </select>
-    <div className="flex items-center gap-1 whitespace-nowrap"><button className={button} disabled={busy} onClick={() => rename(true)}>追加</button><button className={button} disabled={!current || busy} onClick={() => rename(false)}>名前変更</button><button className={button} disabled={!current || busy} onClick={() => { if (window.confirm("この仕向を削除しますか？")) void select({ ...doc, selected: "", variants: doc.variants.filter(v => v !== current) }, false); }}>削除</button><button className={button} disabled={busy} onClick={() => file.current?.click()}>CSV から取り込み</button></div>
+    <div className="flex items-center gap-1 whitespace-nowrap"><button className={button} disabled={busy} onClick={() => rename(true)}>追加</button><button className={button} disabled={!current || busy} onClick={() => rename(false)}>名前変更</button><button className={button} disabled={!current || busy} onClick={remove}>削除</button><button className={button} disabled={busy} onClick={() => file.current?.click()}>CSV から取り込み</button></div>
     <div className="flex flex-col gap-1">
     <button className={`${primaryButton} self-start`} disabled={!loaded || busy} onClick={async () => {
       if (error && !window.confirm("読めなかった仕向ファイルを上書きしますか？")) return;
@@ -97,12 +107,16 @@ export function VariantsPanel() {
     <input ref={file} type="file" accept=".csv" hidden onChange={async e => {
       const picked = e.target.files?.[0]; e.target.value = ""; if (!picked) return;
       try {
-        const name = picked.name.replace(/\.[^.]+$/, "");
+        const csvName = picked.name.replace(/\.[^.]+$/, "");
         const values = parseInitFromCsv(decodeVariantsCsv(await picked.arrayBuffer()));
         if (!values.length) { setErrors({ "": "#Init の初期値が見つかりません" }); return; }
         const latest = useVariantsStore.getState().doc;
+        const updateSelected = latest.selected !== csvName
+          && latest.variants.some(v => v.name === latest.selected)
+          && window.confirm(`選択中の仕向「${latest.selected}」を、この CSV の内容で更新しますか？\n「キャンセル」を押すと、「${csvName}」という仕向として取り込みます。`);
+        const name = updateSelected ? latest.selected : csvName;
         const existing = latest.variants.find(v => v.name === name);
-        if (existing && !window.confirm(`${name} を上書きしますか？`)) return;
+        if (!updateSelected && existing && !window.confirm(`${name} を上書きしますか？`)) return;
         const next = { ...latest, selected: name, variants: existing
           ? latest.variants.map(v => v === existing ? { ...v, values } : v)
           : [...latest.variants, { name, values }] };
