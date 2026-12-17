@@ -220,6 +220,20 @@ inactive: {signal: a.c/X, when: [0]}
     expect(state().selectedVariant).toBe("EU2");
     expect(localStorage.setItem).not.toHaveBeenCalled();
   });
+  it("仕向を削除すると上書き・保存 YAML・ビューアの選択から消えて共通の値に戻る", () => {
+    read("version: 2\nvariants: [EU, US]\nsignals:\n  SPEED: {lsb: 1, variants: {EU: {lsb: 0.1}, US: {lsb: 0.2}}}\n");
+    state().setSelectedVariant("EU");
+    vi.mocked(localStorage.getItem).mockReturnValue("EU");
+    vi.mocked(localStorage.setItem).mockClear();
+    state().removeVariant("EU");
+    expect(state().selectedVariant).toBe("");
+    expect(state().lsbMapping.SPEED).toBe("1");
+    expect(state().signalDefs.variantNames).toEqual(["US"]);
+    expect(state().signalDefs.variants).toEqual({ US: { SPEED: { lsb: 0.2 } } });
+    expect(output().variants).toEqual(["US"]);
+    expect(output().signals.SPEED).toEqual({ lsb: 1, variants: { US: { lsb: 0.2 } } });
+    expect(localStorage.setItem).toHaveBeenCalledExactlyOnceWith("sim-gui:signals-variant:v1", "");
+  });
   it("上書きがある信号は差分へ、ない信号は base へ書き戻す", () => {
     read();
     state().setSelectedVariant("EU");

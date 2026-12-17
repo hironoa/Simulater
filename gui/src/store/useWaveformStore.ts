@@ -64,6 +64,7 @@ interface WaveformStore extends AppState {
   selectedVariant: string;
   setSelectedVariant: (variant: string) => void;
   renameVariant: (oldName: string, newName: string) => void;
+  removeVariant: (name: string) => void;
   setVariantOverride: (sig: string, enabled: boolean) => void;
   setInactive: (config: InactiveConfig) => void;
   inactiveEditorOpen: boolean;
@@ -295,6 +296,21 @@ export const useWaveformStore = create<WaveformStore>((set, get) => ({
     if (useLiveStore.getState().mode === "offline") {
       try {
         if (localStorage.getItem("sim-gui:signals-variant:v1") === oldName) localStorage.setItem("sim-gui:signals-variant:v1", newName);
+      } catch { /* unavailable */ }
+    }
+  },
+  removeVariant: (name) => {
+    if (!name) return;
+    const state = get();
+    const variants = { ...state.signalDefs.variants };
+    delete variants[name];
+    const signalDefs = { ...state.signalDefs, variants,
+      variantNames: state.signalDefs.variantNames.filter(variant => variant !== name) };
+    const selectedVariant = state.selectedVariant === name ? "" : state.selectedVariant;
+    set({ signalDefs, selectedVariant, ...effectiveMappings(signalDefs, selectedVariant), autoAdjustTrigger: state.autoAdjustTrigger + 1 });
+    if (useLiveStore.getState().mode === "offline") {
+      try {
+        if (localStorage.getItem("sim-gui:signals-variant:v1") === name) localStorage.setItem("sim-gui:signals-variant:v1", "");
       } catch { /* unavailable */ }
     }
   },
