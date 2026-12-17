@@ -1,7 +1,7 @@
 import { displaySignalName } from "../../utils/displaySignalName";
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { useShallow } from "zustand/react/shallow";
-import { X, Lock, Unlock, GripVertical } from "lucide-react";
+import { X, Lock, Unlock, GripVertical, Settings } from "lucide-react";
 import { useLiveStore } from "../../live/liveStore";
 import { liveController } from "../../live/controller";
 import { createMomentaryButton } from "../../live/momentaryButton";
@@ -27,6 +27,91 @@ const WIDGETS: { value: InputWidget; label: string }[] = [
 ];
 
 const field = "px-1.5 py-0.5 text-xs rounded border border-gray-300 dark:border-slate-600 bg-white dark:bg-slate-900";
+
+export function SliderRow({ item, slider, unit, writeSlider }: {
+  item: InputItem; slider: number; unit?: string; writeSlider: (value: number) => void;
+}) {
+  const live = liveController();
+  const [draft, setDraft] = useState<string | null>(null);
+  // Escape で blur する前に編集を取り消す。変更せずにフォーカスを外した場合も書き込まない
+  const edited = useRef(false);
+  const [open, setOpen] = useState(false);
+  const settingsRef = useRef<HTMLDivElement>(null);
+  const buttonRef = useRef<HTMLButtonElement>(null);
+  const popupRef = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (!open) return;
+    popupRef.current?.scrollIntoView({ block: "nearest", inline: "nearest" });
+    const outside = (e: PointerEvent) => {
+      if (e.target instanceof Node && !settingsRef.current?.contains(e.target)) setOpen(false);
+    };
+    const escape = (e: KeyboardEvent) => {
+      if (e.key !== "Escape") return;
+      if (popupRef.current?.contains(document.activeElement)) buttonRef.current?.focus();
+      setOpen(false);
+    };
+    document.addEventListener("pointerdown", outside);
+    document.addEventListener("keydown", escape);
+    return () => {
+      document.removeEventListener("pointerdown", outside);
+      document.removeEventListener("keydown", escape);
+    };
+  }, [open]);
+
+  const commit = (keepFocus: boolean) => {
+    const text = draft?.trim();
+    const n = text ? Number(text) : NaN;
+    const value = edited.current && Number.isFinite(n) ? Math.min(item.max, Math.max(item.min, n)) : null;
+    edited.current = false;
+    setDraft(keepFocus ? String(value ?? slider) : null);
+    if (value !== null && value !== slider) writeSlider(value);
+  };
+  const rangeLabel = "max-w-14 truncate text-[11px] font-mono text-gray-500 dark:text-gray-400";
+  return (
+    <div className="relative flex min-w-0 items-center gap-1">
+      <input className={cn(field, "w-16 shrink-0 text-right font-mono")} inputMode="decimal"
+        aria-label={`${item.name} の設定値`} value={draft ?? String(slider)}
+        onFocus={() => setDraft(String(slider))}
+        onChange={e => { edited.current = true; setDraft(e.target.value); }}
+        onBlur={() => commit(false)}
+        onKeyDown={e => {
+          if (e.nativeEvent.isComposing) return;
+          if (e.key === "Enter") { e.preventDefault(); commit(true); }
+          if (e.key === "Escape") {
+            e.preventDefault();
+            edited.current = false;
+            e.currentTarget.blur();
+          }
+        }} />
+      {unit && <span className="text-xs">{unit}</span>}
+      <span className={rangeLabel} title="最小">{item.min}</span>
+      <input type="range" className="min-w-0 flex-1" min={item.min} max={item.max} step={item.step} value={slider}
+        onChange={e => writeSlider(Number(e.target.value))} />
+      <span className={rangeLabel} title="最大">{item.max}</span>
+      <div ref={settingsRef} className="shrink-0">
+        <button type="button" ref={buttonRef} className="flex items-center text-gray-500 hover:text-blue-500 dark:text-gray-400"
+          aria-label={`${item.name} の範囲と刻み`} title="最小・最大・刻みを変える" aria-expanded={open}
+          onClick={() => setOpen(!open)}><Settings size={13} /></button>
+        {open && (
+          <div ref={popupRef} className="absolute right-0 top-full z-20 mt-1 flex max-w-full gap-1 rounded border border-gray-300 bg-white p-1.5 shadow dark:border-slate-600 dark:bg-slate-800">
+            <label className="flex min-w-0 flex-col text-[11px]">最小
+              <input type="number" className={cn(field, "w-16 max-w-full")} value={item.min} title="最小" aria-label={`${item.name} の最小`}
+                onChange={e => live.updateInput(item.name, { min: Number(e.target.value) })} />
+            </label>
+            <label className="flex min-w-0 flex-col text-[11px]">最大
+              <input type="number" className={cn(field, "w-16 max-w-full")} value={item.max} title="最大" aria-label={`${item.name} の最大`}
+                onChange={e => live.updateInput(item.name, { max: Number(e.target.value) })} />
+            </label>
+            <label className="flex min-w-0 flex-col text-[11px]">刻み
+              <input type="number" className={cn(field, "w-16 max-w-full")} value={item.step} title="刻み" min={0} aria-label={`${item.name} の刻み`}
+                onChange={e => { const v = Number(e.target.value); if (v > 0) live.updateInput(item.name, { step: v }); }} />
+            </label>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
 
 interface InputCardProps {
   item: InputItem;
@@ -190,11 +275,11 @@ function InputCard({ item, names, current, pending, held, base }: InputCardProps
   const currentShown = !known ? "現在 —"
     : converted ? <>{`現在 ${physicalInputText(current, { lsb, offset })}${unit ? ` ${unit}` : ""} (${formatValue(current, "dec")}`}{rounded})</>
       : <>{`現在 ${formatValue(current, "dec")}`}{rounded}</>;
-  // 反映待ちのバッジ。値は入力欄と同じ単位（物理値で入力中なら物理値と単位）
+  // スライダは設定値の欄に値を出す。ほかのバッジの値は入力欄と同じ単位で表示する
   const pendingBadge = pending !== undefined && (
     <span className="font-mono text-[11px] px-1 rounded bg-sky-100 text-sky-800 dark:bg-sky-900/50 dark:text-sky-200 truncate max-w-[9rem] shrink-0"
       title={`次のステップの開始時にメモリへ書き込みます。生の値: ${pending}`}>
-      反映待ち {display(pending)}{physical && unit ? ` ${unit}` : ""}
+      {item.widget === "slider" ? "反映待ち" : `反映待ち ${display(pending)}${physical && unit ? ` ${unit}` : ""}`}
     </span>
   );
 
@@ -269,16 +354,7 @@ function InputCard({ item, names, current, pending, held, base }: InputCardProps
       )}
 
       {item.widget === "slider" && (
-        <div className="flex items-center gap-1">
-          <input type="number" className={cn(field, "w-14")} value={item.min} title="最小"
-            onChange={(e) => live.updateInput(item.name, { min: Number(e.target.value) })} />
-          <input type="range" className="flex-1" min={item.min} max={item.max} step={item.step} value={slider}
-            onChange={(e) => writeSlider(Number(e.target.value))} />
-          <input type="number" className={cn(field, "w-14")} value={item.max} title="最大"
-            onChange={(e) => live.updateInput(item.name, { max: Number(e.target.value) })} />
-          <input type="number" className={cn(field, "w-12")} value={item.step} title="刻み" min={0}
-            onChange={(e) => { const v = Number(e.target.value); if (v > 0) live.updateInput(item.name, { step: v }); }} />
-        </div>
+        <SliderRow item={item} slider={slider} unit={converted && item.raw ? undefined : unit} writeSlider={writeSlider} />
       )}
 
       {item.widget === "toggle" && (
