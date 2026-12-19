@@ -243,13 +243,24 @@ static int block_prefix(line_t *ls, size_t n, size_t start, size_t *hdr,
     *hdr = 0;
     for (j = start + 1; j < n && !is_mod(&ls[j]); j++) {
         if (is_init(&ls[j])) {
-            int k;
+            int k, ninit = ls[j].ncells - 1;
             if (t->ninit) { snprintf(err, cap, "%d 行目: #Init 行が複数あります", ls[j].lineno); return -1; }
-            if (ls[j].ncells < 2 || j + 1 >= n || is_mod(&ls[j+1]) ||
+            /* Excel が付ける末尾の空セルだけを変数名から除く。 */
+            for (; ninit > 0; ninit--) {
+                char *v = cell_value(&ls[j], ninit);
+                const char *p = v, *e = v + strlen(v);
+                size_t w;
+                int empty;
+                while (p < e && (w = ws_len(p, e)) > 0) p += w;
+                empty = p == e;
+                free(v);
+                if (!empty) break;
+            }
+            if (ninit == 0 || j + 1 >= n || is_mod(&ls[j+1]) ||
                 first_starts(&ls[j+1], '#') || first_starts(&ls[j+1], ';')) {
                 snprintf(err, cap, "%d 行目: #Init の変数名または次の初期値行がありません", ls[j].lineno); return -1;
             }
-            t->ninit = ls[j].ncells - 1;
+            t->ninit = ninit;
             t->init_names = sim_xcalloc((size_t)t->ninit, sizeof *t->init_names);
             t->init_cells = sim_xcalloc((size_t)t->ninit, sizeof *t->init_cells);
             t->init_header = j; t->init_values = j + 1;

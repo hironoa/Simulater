@@ -1393,6 +1393,7 @@ fi
 echo "== modi initialization"
 run_cmp modi_every.csv 0
 run_cmp modi_auto_once.csv 0
+run_cmp modi_excel.csv 0
 "$SIM" run "$T/csv/modi_once.csv" --csv-init=once -o "$WORK/modi_once" --fixed-time > "$WORK/modi.log" 2>&1
 RC=$?
 check "modi once distinct second row" test "$RC" -eq 0

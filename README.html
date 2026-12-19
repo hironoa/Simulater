@@ -745,6 +745,7 @@ ng.csv
     <summary><code>modi</code> — 初期化つきのブロック</summary>
     <div class="in">
       <p><code>#InitWheneverCall,変数名,...</code> と次の初期値の行（先頭のセルはコメント欄）の後に、<code>#COMMENT</code> と通常のデータ行を置きます。</p>
+      <p>Excel で保存して行末にカンマが付いた CSV もそのまま読めます。</p>
       <p><code>csv_init = auto | once | every</code>（既定 <code>auto</code>）か、CLI の <code>--csv-init=...</code> で、初期化する時機を選べます。<code>auto</code> は、<code>#InitWheneverCall</code> なら毎行、それ以外の <code>#Init...</code> なら最初の行の前だけです。</p>
       <p>書き込みの順は 初期値 → 行の入力 → 関数の呼び出し で、空の初期値は書き込みません。GUI の再生は初期化を独立した入力列へ展開して記録するので、保存した <code>mod</code> の CSV を <code>sim run</code> で再実行しても順序を再現します。</p>
     </div>
