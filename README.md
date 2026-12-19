@@ -78,6 +78,7 @@ mod,func1,func1単体テスト,3,2
 
 `modi` は初期化つきのブロックです。`#InitWheneverCall,変数名,...` と次の初期値行
 （先頭セルはコメント欄）の後に `#COMMENT` と通常のデータ行を置きます。
+Excel で保存して行末にカンマが付いた CSV もそのまま読めます。
 `csv_init = auto | once | every`（既定 `auto`）、CLI の `--csv-init=...` で初期化時機を選べます。
 `auto` は `#InitWheneverCall` なら毎行、それ以外の `#Init...` なら最初の行の前だけ。
 書き込み順は初期値 → 行の入力 → 関数呼び出しで、空の初期値は書き込みません。

@@ -1038,6 +1038,7 @@ if "%RC%"=="0" (call :ok "definition text ran nonzero checks") else (call :ng "d
 echo == modi and configured definitions
 call :run_cmp modi_every.csv 0
 call :run_cmp modi_auto_once.csv 0
+call :run_cmp modi_excel.csv 0
 "%SIM%" run "%T%\csv\modi_once.csv" --csv-init=once -o "%WORK%\modi_once" --fixed-time > "%WORK%\modi.log" 2>&1
 set RC=%ERRORLEVEL%
 if "%RC%"=="0" (call :ok "modi once") else (call :ng "modi once")
