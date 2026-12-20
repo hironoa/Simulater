@@ -205,6 +205,18 @@ typedef struct {
     int verbose;             /* 1 なら読み込み中の警告や詳細を標準エラーに出す */
 } sim_open_opts;
 
+/* 自動ローカル変数・引数の現在値（ブレーク停止中・行ステップ実行中に取得） */
+typedef struct {
+    const char *name;        /* 変数名 */
+    const char *type_name;   /* 型名（例: "unsigned char"） */
+    int is_param;            /* 引数なら 1、ローカル変数なら 0 */
+    int is_float;            /* 浮動小数なら 1 */
+    int is_signed;           /* 符号付き整数なら 1 */
+    uint32_t size;           /* バイト数（1..8） */
+    uint64_t raw;            /* 生の値（リトルエンディアン整数 / IEEE754 ビット列） */
+    double value;            /* 数値（表示用） */
+} sim_local_val;
+
 struct sim_backend {
     const char *name;        /* "mock" など */
     int ptr_size;            /* ターゲットのポインタのバイト数 */
@@ -286,6 +298,9 @@ struct sim_backend {
                               sim_path_step *steps, size_t scap, size_t *ns,
                               sim_path_step *cycle_lines, size_t ccap, size_t *nc);
     void (*write_watch_clear)(sim_backend *b);
+
+    /* 省略可: 現在停止中（実行中）関数の自動ローカル変数・引数の値を読み出す */
+    size_t (*read_locals)(sim_backend *b, sim_local_val *out, size_t cap);
 
     int csv_init;            /* 0 auto, 1 once, 2 every */
     void *impl;              /* バックエンド固有のデータ */

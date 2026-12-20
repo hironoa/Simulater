@@ -100,9 +100,19 @@ const rl78_sym *rl78_elf_symbol(const rl78_elf *e, const char *name);
 /* ---------------------------------------------------------------- シンボル表 */
 
 typedef struct {
+    const char *name;
+    const sim_type *type;
+    uint32_t loc;           /* is_reg=0: SP からのオフセット, is_reg=1: レジスタ番号 */
+    uint8_t is_reg;         /* 1 = レジスタ (cls 4/0x11), 0 = スタック (cls 1/9) */
+    uint8_t is_param;       /* 1 = 引数 (cls 9/0x11), 0 = 自動ローカル (cls 1/4) */
+} rl78_localinfo;
+
+typedef struct {
     sim_func f;
     uint32_t size;          /* 関数の大きさ（分かれば。0 = 不明） */
     int from_dwarf;
+    rl78_localinfo *locals;
+    int nlocals;
 } rl78_funcinfo;
 
 typedef struct {

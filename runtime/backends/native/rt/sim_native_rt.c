@@ -110,18 +110,25 @@ volatile int __sim_trace_active = 0;
 void (*__sim_host_trace_line)(unsigned int unit_tag, int local_id, int depth) = 0;
 void (*__sim_host_enter)(int depth) = 0;
 void (*__sim_host_leave)(int depth) = 0;
+void (*__sim_host_local)(const void *addr, unsigned int size, unsigned int flags, const char *name, int depth) = 0;
 static int __sim_trace_depth = 0;
 
 void __sim_trace_enter(void)
 {
     __sim_trace_depth++;
-    if (__sim_ww_active && __sim_host_enter) __sim_host_enter(__sim_trace_depth);
+    if ((__sim_ww_active || __sim_trace_active) && __sim_host_enter) __sim_host_enter(__sim_trace_depth);
 }
 
 void __sim_trace_leave(void)
 {
-    if (__sim_ww_active && __sim_host_leave) __sim_host_leave(__sim_trace_depth);
+    if ((__sim_ww_active || __sim_trace_active) && __sim_host_leave) __sim_host_leave(__sim_trace_depth);
     if (__sim_trace_depth > 0) __sim_trace_depth--;
+}
+
+void __sim_trace_local(const void *addr, unsigned int size, unsigned int flags, const char *name)
+{
+    if (__sim_trace_active && __sim_host_local)
+        __sim_host_local(addr, size, flags, name, __sim_trace_depth);
 }
 
 void __sim_trace_line(unsigned int unit_tag, int local_id)

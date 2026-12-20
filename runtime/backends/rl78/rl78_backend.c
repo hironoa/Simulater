@@ -1356,6 +1356,77 @@ static int b_write_watch_detail(sim_backend *b, uint64_t seq,
     return -1;
 }
 
+static size_t b_read_locals(sim_backend *b, sim_local_val *out, size_t cap)
+{
+    be_t *z = b->impl;
+    uint32_t pc, sp;
+    const rl78_funcinfo *fi = NULL;
+    size_t i, n = 0;
+    if (!z || !z->cpu) return 0;
+    pc = rl78_get_reg(z->cpu, RL78_REG_PC);
+    sp = rl78_get_reg(z->cpu, RL78_REG_SP);
+    for (i = 0; i < z->st.nfuncs; i++) {
+        const rl78_funcinfo *f = &z->st.funcs[i];
+        if (!f->nlocals) continue;
+        if (pc >= f->f.addr && f->size && pc < f->f.addr + f->size) { fi = f; break; }
+    }
+    if (!fi) return 0;
+    for (i = 0; i < (size_t)fi->nlocals; i++) {
+        const rl78_localinfo *lv = &fi->locals[i];
+        const sim_type *t = lv->type;
+        uint64_t raw = 0;
+        double val = 0;
+        if (!t || !lv->name || !lv->name[0]) continue;
+        if (t->kind != SIM_T_INT && t->kind != SIM_T_UINT && t->kind != SIM_T_BOOL &&
+            t->kind != SIM_T_FLOAT && t->kind != SIM_T_PTR) continue;
+        if (t->size < 1 || t->size > 8) continue;
+        if (lv->is_reg) {
+            if (lv->loc <= 7u) {
+                raw = rl78_get_reg(z->cpu, (rl78_reg)(RL78_REG_X + lv->loc)) & 0xFFu;
+            } else if (lv->loc >= 0x100u && lv->loc <= 0x103u) {
+                raw = rl78_get_reg(z->cpu, (rl78_reg)(RL78_REG_AX + (lv->loc - 0x100u))) & 0xFFFFu;
+            } else {
+                continue;
+            }
+        } else {
+            uint32_t addr = 0xF0000u + ((sp + lv->loc) & 0xFFFFu);
+            raw = peek_u64_le(z->cpu, addr, t->size);
+        }
+        if (t->kind == SIM_T_FLOAT) {
+            if (t->size == 4) {
+                uint32_t u = (uint32_t)raw;
+                float fv;
+                memcpy(&fv, &u, sizeof fv);
+                val = (double)fv;
+            } else {
+                double dv;
+                memcpy(&dv, &raw, sizeof dv);
+                val = dv;
+            }
+        } else if (t->kind == SIM_T_INT) {
+            int bits = (int)(t->size * 8);
+            int64_t sv = (bits < 64 && (raw & (1ULL << (bits - 1))))
+                             ? (int64_t)(raw | (~0ULL << bits))
+                             : (int64_t)raw;
+            val = (double)sv;
+        } else {
+            val = (double)raw;
+        }
+        if (out && n < cap) {
+            out[n].name = lv->name;
+            out[n].type_name = t->name ? t->name : "";
+            out[n].is_param = lv->is_param;
+            out[n].is_float = (t->kind == SIM_T_FLOAT);
+            out[n].is_signed = (t->kind == SIM_T_INT);
+            out[n].size = t->size;
+            out[n].raw = raw;
+            out[n].value = val;
+        }
+        n++;
+    }
+    return n;
+}
+
 static void b_write_watch_clear(sim_backend *b)
 {
     be_t *z = b->impl;
@@ -2333,6 +2404,7 @@ sim_backend *sim_backend_open(const sim_open_opts *o, char *err, size_t errlen)
     b->write_watch_read = b_write_watch_read;
     b->write_watch_detail = b_write_watch_detail;
     b->write_watch_clear = b_write_watch_clear;
+    b->read_locals = b_read_locals;
     b->lookup_var = NULL;
     b->close = b_close;
     b->ptr_to_addr = b_ptr_to_addr;

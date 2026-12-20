@@ -372,9 +372,10 @@ int rl78_lmf_load(rl78_elf *e, rl78_symtab *t, rl78_warns *w,
         if (s->cls == 0x65 && !strcmp(s->name, ".ef")) { active = (size_t)-1; continue; }
         if ((s->cls == 0x26 || s->cls == 3) && (s->x & 3) == 2) {
             rl78_funcinfo *fi = rl78_symtab_add_func(t);
-            uint32_t j, np = 0, k = 0;
+            uint32_t j, np = 0, nl = 0, k = 0, kl = 0;
             const char **pn;
             const sim_type **pt;
+            rl78_localinfo *locs;
             fi->f.name = cname(s->name); fi->f.file = s->file; fi->f.addr = s->value;
             fi->f.is_external = s->cls == 0x26;
             fi->f.ret = lmf_type(&types,s,1,0); fi->size = s->aux ? u32(s->aux+4) : 0;
@@ -383,18 +384,38 @@ int rl78_lmf_load(rl78_elf *e, rl78_symtab *t, rl78_warns *w,
                     s->bf_line = u16(syms[j].aux + 4);
                 if (syms[j].cls == 0x65 && !strcmp(syms[j].name,".ef")) break;
                 if ((syms[j].x & 3) == 2 && (syms[j].cls == 3 || syms[j].cls == 0x26)) break;
-                if (syms[j].cls == 9 || syms[j].cls == 0x11) np++;
+                if (syms[j].cls == 9 || syms[j].cls == 0x11) { np++; nl++; }
+                else if (syms[j].cls == 1 || syms[j].cls == 4) nl++;
             }
             pn = ar_alloc(&t->ar, (size_t)np*sizeof *pn); pt = ar_alloc(&t->ar, (size_t)np*sizeof *pt);
+            locs = nl ? ar_alloc(&t->ar, (size_t)nl * sizeof *locs) : NULL;
             fi->f.nparams = (int)np; fi->f.param_names = pn; fi->f.param_types = pt;
-            for (j = i+1; k < np; j++) if (syms[j].cls == 9 || syms[j].cls == 0x11) {
-                sim_type *arg = lmf_type(&types,&syms[j],0,0);
-                /* 呼び出し側から設定する引数値。指す先の修飾は保持する。 */
-                if (arg->is_const) {
-                    sim_type *plain = ar_alloc(&t->ar, sizeof *plain);
-                    *plain = *arg; plain->is_const = 0; arg = plain;
+            fi->locals = locs; fi->nlocals = (int)nl;
+            for (j = i+1; j < n && syms[j].cls != 0x67; j++) {
+                if (syms[j].cls == 0x65 && !strcmp(syms[j].name,".ef")) break;
+                if ((syms[j].x & 3) == 2 && (syms[j].cls == 3 || syms[j].cls == 0x26)) break;
+                if (syms[j].cls == 9 || syms[j].cls == 0x11 || syms[j].cls == 1 || syms[j].cls == 4) {
+                    sim_type *vt = lmf_type(&types,&syms[j],0,0);
+                    int is_p = (syms[j].cls == 9 || syms[j].cls == 0x11);
+                    int is_r = (syms[j].cls == 4 || syms[j].cls == 0x11);
+                    if (is_p && k < np) {
+                        /* 呼び出し側から設定する引数値。指す先の修飾は保持する。 */
+                        sim_type *arg = vt;
+                        if (arg->is_const) {
+                            sim_type *plain = ar_alloc(&t->ar, sizeof *plain);
+                            *plain = *arg; plain->is_const = 0; arg = plain;
+                        }
+                        pn[k] = cname(syms[j].name); pt[k++] = arg;
+                    }
+                    if (locs && kl < nl) {
+                        locs[kl].name = cname(syms[j].name);
+                        locs[kl].type = vt;
+                        locs[kl].loc = syms[j].value;
+                        locs[kl].is_reg = (uint8_t)is_r;
+                        locs[kl].is_param = (uint8_t)is_p;
+                        kl++;
+                    }
                 }
-                pn[k] = cname(syms[j].name); pt[k++] = arg;
             }
             active = t->nfuncs-1; t->dwarf_ok = 1;
             continue;

@@ -2816,6 +2816,117 @@ static void api_debug_action(sim_sock s, req_t *r)
     sim_buf_free(&b);
 }
 
+static void api_locals(sim_sock s)
+{
+    sim_buf b;
+    sim_local_val locs[64];
+    size_t n = 0, i;
+    int supported = 0, paused = 0;
+    char func[256] = "";
+    sim_mutex_lock(G.mu);
+    supported = (G.b->read_locals != NULL);
+    paused = G.dbg_paused ? 1 : 0;
+    if (paused) snprintf(func, sizeof func, "%s", G.dbg_func);
+    if (paused && G.b->read_locals) {
+        n = G.b->read_locals(G.b, locs, 64);
+        if (n > 64) n = 64;
+    }
+    sim_mutex_unlock(G.mu);
+
+    sim_buf_init(&b);
+    sim_buf_printf(&b, "{\"supported\":%s,\"paused\":%s,\"func\":",
+                   supported ? "true" : "false", paused ? "true" : "false");
+    sim_buf_json_str(&b, func);
+    sim_buf_adds(&b, ",\"locals\":[");
+    for (i = 0; i < n; i++) {
+        char txt[64], hex[32];
+        double dval;
+        if (i) sim_buf_addc(&b, ',');
+        if (locs[i].is_float) {
+            dval = locs[i].value;
+            snprintf(txt, sizeof txt, "%.6g", dval);
+            hex[0] = 0;
+        } else if (locs[i].is_signed) {
+            int64_t sv = (int64_t)locs[i].raw;
+            dval = (double)sv;
+            snprintf(txt, sizeof txt, "%lld", (long long)sv);
+            snprintf(hex, sizeof hex, "0x%llX", (unsigned long long)(locs[i].raw & (locs[i].size >= 8 ? UINT64_MAX : ((1ULL << (locs[i].size * 8)) - 1ULL))));
+        } else {
+            dval = (double)locs[i].raw;
+            snprintf(txt, sizeof txt, "%llu", (unsigned long long)locs[i].raw);
+            snprintf(hex, sizeof hex, "0x%llX", (unsigned long long)locs[i].raw);
+        }
+        sim_buf_adds(&b, "{\"name\":");
+        sim_buf_json_str(&b, locs[i].name ? locs[i].name : "");
+        sim_buf_adds(&b, ",\"type\":");
+        sim_buf_json_str(&b, locs[i].type_name ? locs[i].type_name : "");
+        sim_buf_printf(&b, ",\"isParam\":%s,\"isFloat\":%s,\"isSigned\":%s,\"size\":%u,\"value\":",
+                       locs[i].is_param ? "true" : "false",
+                       locs[i].is_float ? "true" : "false",
+                       locs[i].is_signed ? "true" : "false",
+                       (unsigned)locs[i].size);
+        sim_buf_json_num(&b, dval);
+        sim_buf_adds(&b, ",\"text\":");
+        sim_buf_json_str(&b, txt);
+        sim_buf_adds(&b, ",\"hex\":");
+        sim_buf_json_str(&b, hex);
+        sim_buf_addc(&b, '}');
+    }
+    sim_buf_adds(&b, "]}");
+    send_json(s, 200, &b);
+    sim_buf_free(&b);
+}
+
+static void api_peek(sim_sock s, req_t *r)
+{
+    sj_value *doc, *arr, *el;
+    sim_buf b;
+    int first = 1, count = 0;
+    doc = sj_parse(r->body ? r->body : "", r->body_len, NULL, 0);
+    if (!doc || doc->type != SJ_OBJ) { sj_free(doc); send_error(s, 400, "JSON が不正です"); return; }
+    arr = sj_get(doc, "names");
+    if (!arr || arr->type != SJ_ARR) { sj_free(doc); send_error(s, 400, "names 配列を指定してください"); return; }
+    sim_buf_init(&b);
+    sim_mutex_lock(G.mu);
+    sim_buf_printf(&b, "{\"step\":%llu,\"values\":{", (unsigned long long)G.step);
+    for (el = arr->child; el && count < 128; el = el->next) {
+        const char *nm;
+        char err[256], tn[256];
+        sim_ref *ref;
+        const sim_type *t;
+        double v = 0;
+        if (el->type != SJ_STR || !el->str || !el->str[0] || strlen(el->str) > 256) continue;
+        nm = el->str;
+        count++;
+        ref = sim_ref_parse_symbol(G.c, nm, err, sizeof err);
+        if (!ref) continue;
+        if (sim_ref_prefix(ref) != 0 || !scalar_t(sim_ref_type(ref))) {
+            sim_ref_free(ref);
+            continue;
+        }
+        if (sim_ref_read_double(G.c, ref, &v) != 0) {
+            sim_ref_free(ref);
+            continue;
+        }
+        t = sim_ref_type(ref);
+        sim_type_display(t, tn, sizeof tn);
+        if (!first) sim_buf_addc(&b, ',');
+        first = 0;
+        sim_buf_json_str(&b, nm);
+        sim_buf_adds(&b, ":{\"value\":");
+        sim_buf_json_num(&b, v);
+        sim_buf_adds(&b, ",\"type\":");
+        sim_buf_json_str(&b, tn);
+        sim_buf_addc(&b, '}');
+        sim_ref_free(ref);
+    }
+    sim_buf_adds(&b, "}}");
+    sim_mutex_unlock(G.mu);
+    sj_free(doc);
+    send_json(s, 200, &b);
+    sim_buf_free(&b);
+}
+
 static void api_trace_state(sim_sock s, req_t *r)
 {
     char seq_s[32] = "", last_s[16] = "";
@@ -3005,6 +3116,8 @@ static void handle_conn(void *arg)
     else if ((!strcmp(r.method, "GET") || !strcmp(r.method, "POST")) && !strcmp(r.path, "/api/triggers")) api_triggers(s, &r);
     else if ((!strcmp(r.method, "GET") || !strcmp(r.method, "POST")) && !strcmp(r.path, "/api/write-watch")) api_write_watch(s, &r);
     else if (strcmp(r.method, "GET") == 0 && strcmp(r.path, "/api/write-watch/detail") == 0) api_write_watch_detail(s, &r);
+    else if (strcmp(r.method, "GET") == 0 && strcmp(r.path, "/api/locals") == 0) api_locals(s);
+    else if (strcmp(r.method, "POST") == 0 && strcmp(r.path, "/api/peek") == 0) api_peek(s, &r);
     else if (strncmp(r.path, "/api/", 5) == 0) {
         char m[2200];
         snprintf(m, sizeof m, "%s %s はありません", r.method, r.path);

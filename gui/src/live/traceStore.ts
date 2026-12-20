@@ -1,5 +1,5 @@
 import { create } from "zustand";
-import type { BreakpointLoc, DebugAction, DebugState, PathStep, SimApi, SourceFileInfo, TraceEvent, TraceHit } from "./api";
+import type { BreakpointLoc, DebugAction, DebugState, LocalVarValue, PathStep, PeekValue, SimApi, SourceFileInfo, TraceEvent, TraceHit } from "./api";
 import type { TraceMessage } from "./stream";
 
 export const EMPTY_DEBUG: DebugState = { paused: false, fileId: -1, line: 0, func: "", reason: "" };
@@ -25,13 +25,18 @@ export interface TraceStoreState {
   latestSeq: number;
   debug: DebugState;
   breakpoints: BreakpointLoc[];
-  writePathHighlight: { seq: number; varName: string; writeFileId: number; writeLine: number; cycleLines: PathStep[] } | null;
+  locals: LocalVarValue[];
+  localsFunc: string;
+  peekValues: Record<string, PeekValue>;
+  writePathHighlight: { seq: number; cycle: number; varName: string; writeFileId: number; writeLine: number; cycleLines: PathStep[] } | null;
+  waveformClickedCycle: { cycle: number; token: number } | null;
   jumpTarget: { fileId: number; line: number; token: number } | null;
   error: string | null;
 
   setPanelOpen: (open: boolean, api?: SimApi) => void;
   setOnlyLastCycle: (onlyLast: boolean) => void;
   setWritePathHighlight: (hl: TraceStoreState["writePathHighlight"]) => void;
+  setWaveformClickedCycle: (cycle: number) => void;
   loadFiles: (api: SimApi) => Promise<void>;
   selectFile: (api: SimApi, fileId: number) => Promise<void>;
   setEnabled: (api: SimApi, enabled: boolean) => Promise<void>;
@@ -40,6 +45,8 @@ export interface TraceStoreState {
   toggleBreakpoint: (api: SimApi, fileId: number, line: number) => Promise<void>;
   sendDebugAction: (api: SimApi, action: DebugAction) => Promise<void>;
   refreshState: (api: SimApi, resetSeq?: boolean) => Promise<void>;
+  refreshLocals: (api: SimApi) => Promise<void>;
+  refreshPeek: (api: SimApi, names: string[]) => Promise<void>;
   onTraceSignal: (api: SimApi, msg: TraceMessage) => void;
   jumpTo: (api: SimApi, fileId: number, line: number) => void;
 }
@@ -63,7 +70,11 @@ export const useTraceStore = create<TraceStoreState>((set, get) => ({
   latestSeq: 0,
   debug: EMPTY_DEBUG,
   breakpoints: [],
+  locals: [],
+  localsFunc: "",
+  peekValues: {},
   writePathHighlight: null,
+  waveformClickedCycle: null,
   jumpTarget: null,
   error: null,
 
@@ -78,6 +89,9 @@ export const useTraceStore = create<TraceStoreState>((set, get) => ({
   setOnlyLastCycle: (onlyLast) => set({ onlyLastCycle: onlyLast }),
 
   setWritePathHighlight: (hl) => set({ writePathHighlight: hl }),
+
+  setWaveformClickedCycle: (cycle) =>
+    set((s) => ({ waveformClickedCycle: { cycle, token: (s.waveformClickedCycle?.token ?? 0) + 1 } })),
 
   loadFiles: async (api) => {
     try {
@@ -192,6 +206,11 @@ export const useTraceStore = create<TraceStoreState>((set, get) => ({
           error: null,
         };
       });
+      if (res.debug?.paused) {
+        void get().refreshLocals(api);
+      } else if (res.debug && !res.debug.paused && get().locals.length > 0) {
+        set({ locals: [], localsFunc: "" });
+      }
     } catch (e) {
       set({ error: e instanceof Error ? e.message : String(e) });
     } finally {
@@ -201,6 +220,24 @@ export const useTraceStore = create<TraceStoreState>((set, get) => ({
         void get().refreshState(api, false);
       }
     }
+  },
+
+  refreshLocals: async (api) => {
+    try {
+      const res = await api.locals();
+      set({ locals: res.paused ? res.locals : [], localsFunc: res.paused ? res.func : "" });
+    } catch { /* ignore */ }
+  },
+
+  refreshPeek: async (api, names) => {
+    if (names.length === 0) {
+      set({ peekValues: {} });
+      return;
+    }
+    try {
+      const res = await api.peek(names);
+      set({ peekValues: res.values });
+    } catch { /* ignore */ }
   },
 
   onTraceSignal: (api, msg) => {
@@ -217,7 +254,11 @@ export const useTraceStore = create<TraceStoreState>((set, get) => ({
           get().jumpTo(api, msg.debug.fileId, msg.debug.line);
         }
         void get().refreshState(api, false);
+        void get().refreshLocals(api);
         return;
+      }
+      if (!msg.debug.paused && prevPaused) {
+        set({ locals: [], localsFunc: "" });
       }
     }
     if (!st.panelOpen) return;

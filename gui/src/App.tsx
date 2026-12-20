@@ -50,9 +50,20 @@ export default function App() {
 
   const sidebarRef = useRef<HTMLDivElement>(null);
   const tableRef = useRef<HTMLDivElement>(null);
+  const traceRef = useRef<HTMLDivElement>(null);
+  const centerRef = useRef<HTMLDivElement>(null);
   const wrapperRef = useRef<HTMLDivElement>(null);
   const vResizerRef = useRef<HTMLDivElement>(null);
   const hResizerRef = useRef<HTMLDivElement>(null);
+  const traceResizerRef = useRef<HTMLDivElement>(null);
+
+  const [traceHeight, setTraceHeight] = useState<number>(() => {
+    try {
+      const saved = Number(localStorage.getItem("sim_gui_trace_height"));
+      if (Number.isFinite(saved) && saved >= 120 && saved <= 900) return saved;
+    } catch { /* ignore */ }
+    return 320;
+  });
 
   const isSidebarOpenRef = useRef(isSidebarOpen);
   const lastSidebarWidth = useRef(340);
@@ -112,6 +123,9 @@ export default function App() {
   // Resize Logic
   const isResizingV = useRef(false);
   const isResizingH = useRef(false);
+  const isResizingTrace = useRef(false);
+  const traceHeightRef = useRef(traceHeight);
+  traceHeightRef.current = traceHeight;
 
   const onMouseDownV = (e: React.MouseEvent) => {
     if (!isSidebarOpenRef.current) return;
@@ -125,6 +139,13 @@ export default function App() {
     isResizingH.current = true;
     document.body.style.cursor = "ns-resize";
     hResizerRef.current?.classList.add("bg-blue-500");
+    e.preventDefault();
+  };
+
+  const onMouseDownTrace = (e: React.MouseEvent) => {
+    isResizingTrace.current = true;
+    document.body.style.cursor = "ns-resize";
+    traceResizerRef.current?.classList.add("bg-blue-500");
     e.preventDefault();
   };
 
@@ -149,6 +170,18 @@ export default function App() {
         tableRef.current.style.height = `${newTableHeight}px`;
         window.dispatchEvent(new Event("resize"));
       }
+
+      if (isResizingTrace.current && traceRef.current && centerRef.current) {
+        const centerRect = centerRef.current.getBoundingClientRect();
+        const tableH = tableRef.current ? tableRef.current.getBoundingClientRect().height + 6 : 0;
+        let newTraceHeight = centerRect.bottom - tableH - e.clientY;
+        if (newTraceHeight < 120) newTraceHeight = 120;
+        const maxH = Math.max(160, centerRect.height - tableH - 100);
+        if (newTraceHeight > maxH) newTraceHeight = maxH;
+        traceHeightRef.current = Math.round(newTraceHeight);
+        traceRef.current.style.height = `${traceHeightRef.current}px`;
+        window.dispatchEvent(new Event("resize"));
+      }
     };
 
     const onMouseUp = () => {
@@ -161,6 +194,13 @@ export default function App() {
         isResizingH.current = false;
         document.body.style.cursor = "default";
         hResizerRef.current?.classList.remove("bg-blue-500");
+      }
+      if (isResizingTrace.current) {
+        isResizingTrace.current = false;
+        document.body.style.cursor = "default";
+        traceResizerRef.current?.classList.remove("bg-blue-500");
+        setTraceHeight(traceHeightRef.current);
+        try { localStorage.setItem("sim_gui_trace_height", String(traceHeightRef.current)); } catch { /* ignore */ }
       }
     };
 
@@ -274,7 +314,7 @@ export default function App() {
           )}
         />
 
-        <div className="flex flex-col flex-1 overflow-hidden bg-white dark:bg-slate-900 relative transition-colors">
+        <div ref={centerRef} className="flex flex-col flex-1 min-w-0 overflow-hidden bg-white dark:bg-slate-900 relative transition-colors">
           <div className="flex-1 min-h-[100px] relative p-2.5 pb-0 flex flex-col">
             {/* 実行中は軽いライブ描画、一時停止中は全区間を従来の Chart で操作する。どちらも作り直さずに表示だけ切り替える */}
             <div className={cn("flex-1 min-h-0 relative flex flex-col", showLiveChart && "hidden")}>
@@ -288,9 +328,21 @@ export default function App() {
           </div>
 
           {isLive && tracePanelOpen && (
-            <div className="h-[320px] flex flex-col flex-shrink-0 min-h-[160px] relative">
-              <SourceTracePanel />
-            </div>
+            <>
+              <div
+                ref={traceResizerRef}
+                onMouseDown={onMouseDownTrace}
+                className="h-1.5 bg-[#e0e0e0] dark:bg-gray-700 hover:bg-blue-500 cursor-row-resize z-50 transition-colors shrink-0"
+                title="ドラッグして波形とソーストレースの高さを変更"
+              />
+              <div
+                ref={traceRef}
+                style={{ height: `${traceHeight}px` }}
+                className="flex flex-col flex-shrink-0 min-h-[120px] relative"
+              >
+                <SourceTracePanel />
+              </div>
+            </>
           )}
 
           {tablePosition === "bottom" && showTable && (

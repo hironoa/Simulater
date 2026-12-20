@@ -7,6 +7,7 @@ import { buildChartOptions } from "../utils/chartOptionsBuilder";
 import React, { useEffect, useRef, useState, useMemo, useCallback } from "react";
 import * as echarts from "echarts";
 import { useWaveformStore } from "../store/useWaveformStore";
+import { useTraceStore } from "../live/traceStore";
 import { useShallow } from "zustand/react/shallow";
 import {
   calculateAutoYRange,
@@ -633,9 +634,25 @@ export function Chart() {
       .filter((sig) => !!view.chartData?.seriesMap[sig]);
   }, [view]);
 
-  // Handle click for cursor addition
+  // Handle click for cursor addition & write-watch history sync
   useEffect(() => {
+    let downX = 0;
+    let downY = 0;
     const handleMouseDown = (e: MouseEvent) => {
+      downX = e.clientX;
+      downY = e.clientY;
+    };
+    const handleClick = (e: MouseEvent) => {
+      if (Math.hypot(e.clientX - downX, e.clientY - downY) > 4) return;
+      if (!chartInstance.current || !chartData || chartData.steps.length === 0) return;
+      const hoverCursor = useWaveformStore.getState().hoverCursor;
+      if (!hoverCursor) return;
+      const cycle = chartData.steps[hoverCursor.index];
+      if (typeof cycle === "number" && cycle > 0) {
+        useTraceStore.getState().setWaveformClickedCycle(cycle);
+      }
+    };
+    const handleDblClick = () => {
       if (!chartInstance.current || !chartData || chartData.steps.length === 0)
         return;
 
@@ -650,8 +667,14 @@ export function Chart() {
 
     const dom = chartRef.current;
     if (dom) {
-      dom.addEventListener("dblclick", handleMouseDown);
-      return () => dom.removeEventListener("dblclick", handleMouseDown);
+      dom.addEventListener("mousedown", handleMouseDown);
+      dom.addEventListener("click", handleClick);
+      dom.addEventListener("dblclick", handleDblClick);
+      return () => {
+        dom.removeEventListener("mousedown", handleMouseDown);
+        dom.removeEventListener("click", handleClick);
+        dom.removeEventListener("dblclick", handleDblClick);
+      };
     }
   }, [chartData, taskPeriod, addCursor]);
 
