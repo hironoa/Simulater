@@ -244,6 +244,14 @@ static void parse_metadata(const char *text, size_t len, md_tab *t)
                         nd->parent_md = strstr(line, "DW_TAG_pointer_type") ? -1 : extract_md_ref(line, lend, "baseType: ");
                         nd->file_md = -1;
                     }
+                } else if (strstr(line, "!DICompositeType(") && strstr(line, "DW_TAG_enumeration_type")) {
+                    md_node *nd = md_slot(t, (size_t)id);
+                    if (nd) {
+                        nd->kind = MD_TYPE;
+                        nd->line = 0;
+                        nd->parent_md = extract_md_ref(line, lend, "baseType: ");
+                        nd->file_md = -1;
+                    }
                 }
                 free(line);
             }
