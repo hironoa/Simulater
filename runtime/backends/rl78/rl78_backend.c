@@ -1371,9 +1371,9 @@ static size_t b_read_locals(sim_backend *b, sim_local_val *out, size_t cap)
         if (pc >= f->f.addr && f->size && pc < f->f.addr + f->size) { fi = f; break; }
     }
     if (!fi) return 0;
-    /* CA78K0R のスタック変数はプロローグ完了後の SP 基準。
+    /* CA78K0R の LMF はスタック変数・レジスタ引数ともプロローグ完了後の格納先を記録する。
      * 行番号表で関数入口より後ろにある最小のアドレスを本体開始とみなし、
-     * それより前の停止位置（プロローグ未完了）ではスタック変数を返さない。 */
+     * それより前の停止位置（プロローグ未完了）では変数を返さない。 */
     {
         uint32_t body_addr = 0;
         for (i = 0; i < z->st.nlines; i++) {
@@ -1382,7 +1382,7 @@ static size_t b_read_locals(sim_backend *b, sim_local_val *out, size_t cap)
                 if (body_addr == 0 || la < body_addr) body_addr = la;
             }
         }
-        int stack_ready = (pc > fi->f.addr && (body_addr == 0 || pc >= body_addr));
+        if (pc <= fi->f.addr || (body_addr > 0 && pc < body_addr)) return 0;
         for (i = 0; i < (size_t)fi->nlocals; i++) {
             const rl78_localinfo *lv = &fi->locals[i];
             const sim_type *t = lv->type;
@@ -1401,9 +1401,7 @@ static size_t b_read_locals(sim_backend *b, sim_local_val *out, size_t cap)
                     continue;
                 }
             } else {
-                uint32_t addr;
-                if (!stack_ready) continue;
-                addr = 0xF0000u + ((sp + lv->loc) & 0xFFFFu);
+                uint32_t addr = 0xF0000u + ((sp + lv->loc) & 0xFFFFu);
                 raw = peek_u64_le(z->cpu, addr, t->size);
             }
             if (t->kind == SIM_T_FLOAT) {
