@@ -2833,7 +2833,6 @@ static void api_trace_state(sim_sock s, req_t *r)
     if (G.b->trace_read_hits) {
         size_t cnt = G.b->trace_read_hits(G.b, NULL, 0, only_last);
         if (cnt > 0) {
-            if (cnt > 8192) cnt = 8192;
             hits = sim_xmalloc(cnt * sizeof *hits);
             nhits = G.b->trace_read_hits(G.b, hits, cnt, only_last);
             if (nhits > cnt) nhits = cnt;

@@ -772,6 +772,22 @@ static double diff_snap_double(const diff_var_snap_t *s)
     return (double)s->raw;
 }
 
+static int diff_int_eq_double(const diff_var_snap_t *iv, double d)
+{
+    if (d != d) return 0; /* NaN */
+    if (iv->is_signed) {
+        int64_t sv;
+        if (d < -9223372036854775808.0 || d >= 9223372036854775808.0) return 0;
+        sv = (int64_t)d;
+        return (double)sv == d && sv == diff_snap_signed(iv);
+    }
+    if (d < 0.0 || d >= 18446744073709551616.0) return 0;
+    {
+        uint64_t uv = (uint64_t)d;
+        return (double)uv == d && uv == iv->raw;
+    }
+}
+
 static int diff_snap_equal(const diff_var_snap_t *va, const diff_var_snap_t *vb)
 {
     if (va->text_val && vb->text_val)
@@ -779,11 +795,13 @@ static int diff_snap_equal(const diff_var_snap_t *va, const diff_var_snap_t *vb)
     if (va->is_ptr && vb->is_ptr && va->size != vb->size)
         /* 異なるアドレス幅間（LMF vs native）では NULL / 非 NULL の一致で比較 */
         return ((va->raw == 0) == (vb->raw == 0));
-    if (va->is_float || vb->is_float) {
+    if (va->is_float && vb->is_float) {
         double da = diff_snap_double(va), db = diff_snap_double(vb);
         if (da != da && db != db) return 1; /* NaN 同士は一致 */
         return da == db;
     }
+    if (va->is_float) return diff_int_eq_double(vb, diff_snap_double(va));
+    if (vb->is_float) return diff_int_eq_double(va, diff_snap_double(vb));
     if (va->is_signed && vb->is_signed)
         return diff_snap_signed(va) == diff_snap_signed(vb);
     if (!va->is_signed && !vb->is_signed)
