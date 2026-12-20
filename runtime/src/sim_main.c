@@ -523,6 +523,7 @@ typedef struct {
     uint32_t size;
     uint8_t bit_width; /* 0 なら size * 8 */
     uint64_t raw;
+    char *text_val;    /* 非 NULL なら CSV 出力参照（戻り値等）の文字列比較 */
 } diff_var_snap_t;
 
 typedef struct {
@@ -590,6 +591,22 @@ static void push_diff_snap(diff_var_snap_t **arr, size_t *cnt, size_t *cap,
     s->size = size;
     s->bit_width = bit_width;
     s->raw = raw;
+    s->text_val = NULL;
+}
+
+static void push_diff_text(diff_var_snap_t **arr, size_t *cnt, size_t *cap,
+                           const char *name, const char *file, const char *text_val)
+{
+    diff_var_snap_t *s;
+    if (*cnt >= *cap) {
+        *cap = *cap ? *cap * 2 : 64;
+        *arr = sim_xrealloc(*arr, *cap * sizeof **arr);
+    }
+    s = &(*arr)[(*cnt)++];
+    memset(s, 0, sizeof *s);
+    s->name = sim_xstrdup(name);
+    s->file = sim_xstrdup(file ? file : "");
+    s->text_val = sim_xstrdup(text_val ? text_val : "");
 }
 
 #define DIFF_MAX_DEPTH 8
@@ -651,17 +668,36 @@ static int cmp_diff_snap(const void *pa, const void *pb)
     return strcmp(a->file, b->file);
 }
 
-static void collect_diff_row(sim_ctx *c, diff_row_snap_t *rs)
+static void collect_diff_row(sim_ctx *c, diff_row_snap_t *rs, sim_ref *const *out_refs, int nout)
 {
     sim_backend *b = sim_ctx_backend(c);
     size_t i, n = sim_ctx_sym_count(c), cnt = 0, cap = n ? n : 64;
     diff_var_snap_t *arr = sim_xmalloc(cap * sizeof *arr);
+    int k;
     for (i = 0; i < n; i++) {
         const sim_var *v = sim_ctx_sym_var(c, i);
         const sim_type *t = sim_ctx_sym_type(c, i);
         if (!v || !t) continue;
         collect_diff_type(b, sim_ctx_sym_name(c, i), v->file ? v->file : "",
                           v->addr, t, sim_ctx_sym_const(c, i), 0, &arr, &cnt, &cap);
+    }
+    /* CSV の出力列（特に関数の戻り値 func@@）も比較対象に含める */
+    for (k = 0; out_refs && k < nout; k++) {
+        const sim_ref *r = out_refs[k];
+        sim_buf vb;
+        char err[64];
+        int match = -1;
+        char key[512];
+        if (!r) continue;
+        sim_buf_init(&vb);
+        if (sim_ref_check(c, r, NULL, NULL, &vb, &match, err, sizeof err) == 0) {
+            if (sim_ref_is_return(r))
+                snprintf(key, sizeof key, "%s", sim_ref_text(r));
+            else
+                snprintf(key, sizeof key, "[out#%d] %s", k + 1, sim_ref_text(r));
+            push_diff_text(&arr, &cnt, &cap, key, "CSV", sim_buf_cstr(&vb));
+        }
+        sim_buf_free(&vb);
     }
     if (cnt > 1) qsort(arr, cnt, sizeof *arr, cmp_diff_snap);
     rs->vars = arr;
@@ -675,6 +711,7 @@ static void free_diff_row(diff_row_snap_t *rs)
     for (j = 0; j < rs->nvars; j++) {
         free(rs->vars[j].name);
         free(rs->vars[j].file);
+        free(rs->vars[j].text_val);
     }
     free(rs->vars);
     rs->func = NULL;
@@ -711,7 +748,6 @@ static void on_diff_row_a(void *ctx, sim_ctx *c, const char *func, int row_index
 {
     diff_ctx_t *dc = ctx;
     diff_row_snap_t *rs;
-    (void)out_refs; (void)nout;
     if (dc->nrows == dc->cap) {
         dc->cap = dc->cap ? dc->cap * 2 : 64;
         dc->rows = sim_xrealloc(dc->rows, dc->cap * sizeof *dc->rows);
@@ -720,7 +756,7 @@ static void on_diff_row_a(void *ctx, sim_ctx *c, const char *func, int row_index
     memset(rs, 0, sizeof *rs);
     rs->func = sim_xstrdup(func ? func : "");
     rs->row_index = row_index;
-    collect_diff_row(c, rs);
+    collect_diff_row(c, rs, out_refs, nout);
 }
 
 static void on_diff_row_b(void *ctx, sim_ctx *c, const char *func, int row_index,
@@ -731,19 +767,23 @@ static void on_diff_row_b(void *ctx, sim_ctx *c, const char *func, int row_index
     const diff_row_snap_t *ra;
     diff_row_snap_t rb;
     int shown = 0, row_diffs = 0;
-    (void)out_refs; (void)nout;
     if (idx >= dc->nrows) return;
     ra = &dc->rows[idx];
     memset(&rb, 0, sizeof rb);
-    collect_diff_row(c, &rb);
+    collect_diff_row(c, &rb, out_refs, nout);
     while (ia < ra->nvars && ib < rb.nvars) {
         const diff_var_snap_t *va = &ra->vars[ia];
         const diff_var_snap_t *vb = &rb.vars[ib];
         int cmp = strcmp(va->name, vb->name);
+        int is_diff;
         if (cmp < 0) { ia++; continue; }
         if (cmp > 0) { ib++; continue; }
         dc->compared_vars++;
-        if (vb->raw != va->raw) {
+        if (va->text_val && vb->text_val)
+            is_diff = strcmp(va->text_val, vb->text_val) != 0;
+        else
+            is_diff = (vb->raw != va->raw);
+        if (is_diff) {
             row_diffs++;
             if (!dc->first_diff_found) {
                 dc->first_diff_found = 1;
@@ -752,8 +792,13 @@ static void on_diff_row_b(void *ctx, sim_ctx *c, const char *func, int row_index
             }
             if (dc->diff_rows == 0 && shown < dc->max_diffs) {
                 char sa[64], sb[64];
-                format_diff_val(va, va->raw, sa, sizeof sa);
-                format_diff_val(vb, vb->raw, sb, sizeof sb);
+                if (va->text_val && vb->text_val) {
+                    snprintf(sa, sizeof sa, "%s", va->text_val);
+                    snprintf(sb, sizeof sb, "%s", vb->text_val);
+                } else {
+                    format_diff_val(va, va->raw, sa, sizeof sa);
+                    format_diff_val(vb, vb->raw, sb, sizeof sb);
+                }
                 fprintf(stdout, "  %-36s A=%-16s B=%-16s [%s]\n",
                         va->name, sa, sb, va->file);
                 shown++;
@@ -846,8 +891,9 @@ static int cmd_diff(int argc, char **argv)
         sim_ctx_free(ca);
         ba->close(ba);
     }
-    if (sta.errors) {
-        fprintf(stderr, "エラー: 構成 A の実行で %d 件のエラーが起きました\n", sta.errors);
+    if (sta.errors || sta.call_failures) {
+        fprintf(stderr, "エラー: 構成 A の実行でエラーが起きました（ブロックエラー %d 件、行実行失敗 %ld 件）\n",
+                sta.errors, sta.call_failures);
         diff_ctx_free(&dc);
         free(files);
         return 2;
@@ -866,8 +912,15 @@ static int cmd_diff(int argc, char **argv)
         bb->close(bb);
     }
     free(files);
-    if (stb.errors) {
-        fprintf(stderr, "エラー: 構成 B の実行で %d 件のエラーが起きました\n", stb.errors);
+    if (stb.errors || stb.call_failures) {
+        fprintf(stderr, "エラー: 構成 B の実行でエラーが起きました（ブロックエラー %d 件、行実行失敗 %ld 件）\n",
+                stb.errors, stb.call_failures);
+        diff_ctx_free(&dc);
+        return 2;
+    }
+    if (dc.cur_row != dc.nrows || dc.nrows != (size_t)sta.total || dc.cur_row != (size_t)stb.total) {
+        fprintf(stderr, "エラー: 比較できた行数が一致しません（A=%zu/%ld 行、B=%zu/%ld 行）\n",
+                dc.nrows, sta.total, dc.cur_row, stb.total);
         diff_ctx_free(&dc);
         return 2;
     }

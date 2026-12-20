@@ -20,6 +20,7 @@ typedef struct {
 typedef struct {
     long total, ok, ng, nocheck;
     int errors;             /* 実行できなかったブロックの数 */
+    long call_failures;     /* 入力書込・関数呼出に失敗した行の数 */
     double seconds;         /* 対象関数の呼び出しにかかった合計時間 */
 } sim_csv_stats;
 

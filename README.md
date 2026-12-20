@@ -77,7 +77,7 @@ mod,func1,func1単体テスト,3,2
   このシミュレータの結果と突き合わせられる**（`--expect-actual` を付ける）
 
 - `sim run` に `--coverage <出力先>` を付けると、バッチ実行中の **C0 行カバレッジ**（ファイルごとの通過行／実行可能行）と **変数値域サマリ**（min / max / 変化回数）を Markdown / JSON で出力します。
-- `sim diff --abs A.lmf --abs-b B.lmf test.csv`（または `--cfg` / `--cfg-b`）で 2 つの構成（LMF 同士、`exec = native` 同士、LMF vs `native`）を同じテスト CSV で並走させ、全変数・全 RAM から**最初にズレた実行ステップと変数名・値**を自動検出します（一致なら終了コード 0、ズレありなら 1）。
+- `sim diff --a-abs A.lmf --b-abs B.lmf test.csv`（または `--a-cfg` / `--b-cfg`）で 2 つの構成（LMF 同士、`exec = native` 同士、LMF vs `native`）を同じテスト CSV で並走させ、全変数・出力値（戻り値含む）から**最初にズレた実行ステップと変数名・値**を自動検出します（一致なら終了コード 0、ズレありなら 1、実行エラーなら 2）。
 
 `modi` は初期化つきのブロックです。`#InitWheneverCall,変数名,...` と次の初期値行
 （先頭セルはコメント欄）の後に `#COMMENT` と通常のデータ行を置きます。
