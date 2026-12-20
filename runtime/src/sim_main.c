@@ -521,6 +521,7 @@ typedef struct {
     int is_float;
     int is_signed;
     uint32_t size;
+    uint8_t bit_width; /* 0 なら size * 8 */
     uint64_t raw;
 } diff_var_snap_t;
 
@@ -543,23 +544,142 @@ typedef struct {
     size_t compared_vars;
 } diff_ctx_t;
 
-static int diff_var_eligible(const sim_type *t, int is_const)
-{
-    if (is_const || !t) return 0;
-    if (t->kind != SIM_T_INT && t->kind != SIM_T_UINT && t->kind != SIM_T_BOOL && t->kind != SIM_T_FLOAT) return 0;
-    return t->size >= 1 && t->size <= 8;
-}
-
-static int read_sym_raw(sim_backend *b, const sim_var *v, uint64_t *out)
+static int read_addr_raw(sim_backend *b, uint64_t addr, uint32_t sz, uint64_t *out)
 {
     uint8_t buf[8] = {0};
     char err[64];
-    uint32_t i, sz = v->type->size;
+    uint32_t i;
     uint64_t val = 0;
-    if (b->read(b, v->addr, buf, sz, err, sizeof err)) return -1;
+    if (!sz || sz > 8) return -1;
+    if (b->read(b, addr, buf, sz, err, sizeof err)) return -1;
     for (i = sz; i > 0; i--) val = (val << 8) | buf[i - 1];
     *out = val;
     return 0;
+}
+
+static int read_bitfield_raw(sim_backend *b, uint64_t base_addr, int32_t bit_off, uint32_t bit_size, uint64_t *out)
+{
+    uint32_t byte_off, shift, nbytes;
+    uint64_t val = 0;
+    if (bit_off < 0 || !bit_size || bit_size > 64) return -1;
+    byte_off = (uint32_t)bit_off / 8u;
+    shift = (uint32_t)bit_off % 8u;
+    nbytes = (shift + bit_size + 7u) / 8u;
+    if (nbytes > 8u) return -1;
+    if (read_addr_raw(b, base_addr + byte_off, nbytes, &val)) return -1;
+    val >>= shift;
+    if (bit_size < 64u) val &= (1ULL << bit_size) - 1ULL;
+    *out = val;
+    return 0;
+}
+
+static void push_diff_snap(diff_var_snap_t **arr, size_t *cnt, size_t *cap,
+                           const char *name, const char *file,
+                           int is_float, int is_signed, uint32_t size, uint8_t bit_width, uint64_t raw)
+{
+    diff_var_snap_t *s;
+    if (*cnt >= *cap) {
+        *cap = *cap ? *cap * 2 : 64;
+        *arr = sim_xrealloc(*arr, *cap * sizeof **arr);
+    }
+    s = &(*arr)[(*cnt)++];
+    s->name = sim_xstrdup(name);
+    s->file = sim_xstrdup(file ? file : "");
+    s->is_float = is_float;
+    s->is_signed = is_signed;
+    s->size = size;
+    s->bit_width = bit_width;
+    s->raw = raw;
+}
+
+#define DIFF_MAX_DEPTH 8
+#define DIFF_MAX_ARRAY_ELEMS 4096u
+
+static void collect_diff_type(sim_backend *b, const char *name, const char *file,
+                              uint64_t addr, const sim_type *t, int is_const, int depth,
+                              diff_var_snap_t **arr, size_t *cnt, size_t *cap)
+{
+    if (is_const || !t || t->is_const || depth > DIFF_MAX_DEPTH) return;
+    if (t->kind == SIM_T_INT || t->kind == SIM_T_UINT || t->kind == SIM_T_BOOL || t->kind == SIM_T_FLOAT) {
+        uint64_t raw = 0;
+        if (t->size < 1 || t->size > 8) return;
+        if (read_addr_raw(b, addr, t->size, &raw)) return;
+        push_diff_snap(arr, cnt, cap, name, file,
+                       t->kind == SIM_T_FLOAT, t->kind == SIM_T_INT, t->size, 0, raw);
+        return;
+    }
+    if ((t->kind == SIM_T_STRUCT || t->kind == SIM_T_UNION) && t->members && t->nmembers > 0) {
+        int m;
+        for (m = 0; m < t->nmembers; m++) {
+            const sim_member *mb = &t->members[m];
+            char child[512];
+            if (!mb->type) continue;
+            if (mb->name && mb->name[0])
+                snprintf(child, sizeof child, "%s.%s", name, mb->name);
+            else
+                snprintf(child, sizeof child, "%s", name);
+            if (mb->bit_offset >= 0 && mb->bit_size > 0 && mb->bit_size <= 64) {
+                uint64_t raw = 0;
+                if (mb->type->is_const) continue;
+                if (read_bitfield_raw(b, addr, mb->bit_offset, mb->bit_size, &raw)) continue;
+                push_diff_snap(arr, cnt, cap, child, file,
+                               0, mb->type->kind == SIM_T_INT,
+                               (mb->bit_size + 7u) / 8u, (uint8_t)mb->bit_size, raw);
+            } else {
+                collect_diff_type(b, child, file, addr + mb->offset, mb->type,
+                                  mb->type->is_const, depth + 1, arr, cnt, cap);
+            }
+        }
+        return;
+    }
+    if (t->kind == SIM_T_ARRAY && t->target && t->target->size > 0 && t->count > 0) {
+        uint32_t i, lim = t->count < DIFF_MAX_ARRAY_ELEMS ? t->count : DIFF_MAX_ARRAY_ELEMS;
+        for (i = 0; i < lim; i++) {
+            char child[512];
+            snprintf(child, sizeof child, "%s[%u]", name, i);
+            collect_diff_type(b, child, file, addr + (uint64_t)i * t->target->size,
+                              t->target, t->target->is_const, depth + 1, arr, cnt, cap);
+        }
+    }
+}
+
+static int cmp_diff_snap(const void *pa, const void *pb)
+{
+    const diff_var_snap_t *a = pa, *b = pb;
+    int r = strcmp(a->name, b->name);
+    if (r) return r;
+    return strcmp(a->file, b->file);
+}
+
+static void collect_diff_row(sim_ctx *c, diff_row_snap_t *rs)
+{
+    sim_backend *b = sim_ctx_backend(c);
+    size_t i, n = sim_ctx_sym_count(c), cnt = 0, cap = n ? n : 64;
+    diff_var_snap_t *arr = sim_xmalloc(cap * sizeof *arr);
+    for (i = 0; i < n; i++) {
+        const sim_var *v = sim_ctx_sym_var(c, i);
+        const sim_type *t = sim_ctx_sym_type(c, i);
+        if (!v || !t) continue;
+        collect_diff_type(b, sim_ctx_sym_name(c, i), v->file ? v->file : "",
+                          v->addr, t, sim_ctx_sym_const(c, i), 0, &arr, &cnt, &cap);
+    }
+    if (cnt > 1) qsort(arr, cnt, sizeof *arr, cmp_diff_snap);
+    rs->vars = arr;
+    rs->nvars = cnt;
+}
+
+static void free_diff_row(diff_row_snap_t *rs)
+{
+    size_t j;
+    free(rs->func);
+    for (j = 0; j < rs->nvars; j++) {
+        free(rs->vars[j].name);
+        free(rs->vars[j].file);
+    }
+    free(rs->vars);
+    rs->func = NULL;
+    rs->vars = NULL;
+    rs->nvars = 0;
 }
 
 static void format_diff_val(const diff_var_snap_t *s, uint64_t raw, char *out, size_t cap)
@@ -576,7 +696,7 @@ static void format_diff_val(const diff_var_snap_t *s, uint64_t raw, char *out, s
             snprintf(out, cap, "%g", d);
         }
     } else if (s->is_signed) {
-        int bits = (int)(s->size * 8);
+        int bits = s->bit_width ? (int)s->bit_width : (int)(s->size * 8);
         int64_t sv = (bits < 64 && (raw & (1ULL << (bits - 1))))
                          ? (int64_t)(raw | (~0ULL << bits))
                          : (int64_t)raw;
@@ -590,8 +710,6 @@ static void on_diff_row_a(void *ctx, sim_ctx *c, const char *func, int row_index
                           sim_ref *const *out_refs, int nout)
 {
     diff_ctx_t *dc = ctx;
-    sim_backend *b = sim_ctx_backend(c);
-    size_t i, n = sim_ctx_sym_count(c), cnt = 0;
     diff_row_snap_t *rs;
     (void)out_refs; (void)nout;
     if (dc->nrows == dc->cap) {
@@ -602,64 +720,49 @@ static void on_diff_row_a(void *ctx, sim_ctx *c, const char *func, int row_index
     memset(rs, 0, sizeof *rs);
     rs->func = sim_xstrdup(func ? func : "");
     rs->row_index = row_index;
-    rs->vars = sim_xcalloc(n ? n : 1, sizeof *rs->vars);
-    for (i = 0; i < n; i++) {
-        const sim_var *v = sim_ctx_sym_var(c, i);
-        const sim_type *t = sim_ctx_sym_type(c, i);
-        uint64_t raw = 0;
-        if (!v || !diff_var_eligible(t, sim_ctx_sym_const(c, i))) continue;
-        if (read_sym_raw(b, v, &raw)) continue;
-        rs->vars[cnt].name = sim_xstrdup(sim_ctx_sym_name(c, i));
-        rs->vars[cnt].file = sim_xstrdup(v->file ? v->file : "");
-        rs->vars[cnt].is_float = (t->kind == SIM_T_FLOAT);
-        rs->vars[cnt].is_signed = (t->kind == SIM_T_INT);
-        rs->vars[cnt].size = t->size;
-        rs->vars[cnt].raw = raw;
-        cnt++;
-    }
-    rs->nvars = cnt;
+    collect_diff_row(c, rs);
 }
 
 static void on_diff_row_b(void *ctx, sim_ctx *c, const char *func, int row_index,
                           sim_ref *const *out_refs, int nout)
 {
     diff_ctx_t *dc = ctx;
-    sim_backend *b = sim_ctx_backend(c);
-    size_t idx = dc->cur_row++, i, j, nb = sim_ctx_sym_count(c);
+    size_t idx = dc->cur_row++, ia = 0, ib = 0;
     const diff_row_snap_t *ra;
+    diff_row_snap_t rb;
     int shown = 0, row_diffs = 0;
     (void)out_refs; (void)nout;
     if (idx >= dc->nrows) return;
     ra = &dc->rows[idx];
-    for (i = 0; i < ra->nvars; i++) {
-        const diff_var_snap_t *va = &ra->vars[i];
-        for (j = 0; j < nb; j++) {
-            const sim_var *vb = sim_ctx_sym_var(c, j);
-            const sim_type *tb = sim_ctx_sym_type(c, j);
-            uint64_t raw_b = 0;
-            if (!vb || strcmp(sim_ctx_sym_name(c, j), va->name) != 0) continue;
-            if (!diff_var_eligible(tb, sim_ctx_sym_const(c, j))) break;
-            if (read_sym_raw(b, vb, &raw_b)) break;
-            dc->compared_vars++;
-            if (raw_b != va->raw) {
-                row_diffs++;
-                if (!dc->first_diff_found) {
-                    dc->first_diff_found = 1;
-                    fprintf(stdout, "最初のズレを検出: 実行 #%zu（関数 %s、ブロック内 %d 行目）\n",
-                            idx + 1, func && func[0] ? func : ra->func, row_index);
-                }
-                if (dc->diff_rows == 0 && shown < dc->max_diffs) {
-                    char sa[64], sb[64];
-                    format_diff_val(va, va->raw, sa, sizeof sa);
-                    format_diff_val(va, raw_b, sb, sizeof sb);
-                    fprintf(stdout, "  %-36s A=%-16s B=%-16s [%s]\n",
-                            va->name, sa, sb, va->file);
-                    shown++;
-                }
+    memset(&rb, 0, sizeof rb);
+    collect_diff_row(c, &rb);
+    while (ia < ra->nvars && ib < rb.nvars) {
+        const diff_var_snap_t *va = &ra->vars[ia];
+        const diff_var_snap_t *vb = &rb.vars[ib];
+        int cmp = strcmp(va->name, vb->name);
+        if (cmp < 0) { ia++; continue; }
+        if (cmp > 0) { ib++; continue; }
+        dc->compared_vars++;
+        if (vb->raw != va->raw) {
+            row_diffs++;
+            if (!dc->first_diff_found) {
+                dc->first_diff_found = 1;
+                fprintf(stdout, "最初のズレを検出: 実行 #%zu（関数 %s、ブロック内 %d 行目）\n",
+                        idx + 1, func && func[0] ? func : ra->func, row_index);
             }
-            break;
+            if (dc->diff_rows == 0 && shown < dc->max_diffs) {
+                char sa[64], sb[64];
+                format_diff_val(va, va->raw, sa, sizeof sa);
+                format_diff_val(vb, vb->raw, sb, sizeof sb);
+                fprintf(stdout, "  %-36s A=%-16s B=%-16s [%s]\n",
+                        va->name, sa, sb, va->file);
+                shown++;
+            }
         }
+        ia++;
+        ib++;
     }
+    free_diff_row(&rb);
     if (row_diffs > 0) {
         if (dc->diff_rows == 0 && row_diffs > shown)
             fprintf(stdout, "  ...ほか %d 変数で差分\n", row_diffs - shown);
@@ -669,15 +772,8 @@ static void on_diff_row_b(void *ctx, sim_ctx *c, const char *func, int row_index
 
 static void diff_ctx_free(diff_ctx_t *dc)
 {
-    size_t i, j;
-    for (i = 0; i < dc->nrows; i++) {
-        free(dc->rows[i].func);
-        for (j = 0; j < dc->rows[i].nvars; j++) {
-            free(dc->rows[i].vars[j].name);
-            free(dc->rows[i].vars[j].file);
-        }
-        free(dc->rows[i].vars);
-    }
+    size_t i;
+    for (i = 0; i < dc->nrows; i++) free_diff_row(&dc->rows[i]);
     free(dc->rows);
     memset(dc, 0, sizeof *dc);
 }

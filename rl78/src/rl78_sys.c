@@ -315,6 +315,36 @@ void rl78__wr16_slow(rl78_cpu *c, uint32_t a, uint16_t v)
     rl78__wr8_slow(c, a + 1u, (uint8_t)(v >> 8));
 }
 
+uint8_t rl78_bus_read8(rl78_cpu *c, uint32_t addr)
+{
+    if (!c) return 0;
+    return sys_rd8(c, addr & 0xFFFFFu);
+}
+
+void rl78_bus_write(rl78_cpu *c, uint32_t addr, uint32_t val, int size)
+{
+    uint32_t a;
+    if (!c) return;
+    a = addr & 0xFFFFFu;
+    if (size == 2) {
+        uint32_t a1 = (a + 1u) & 0xFFFFFu;
+        if (a == 0xFFFF8u) {
+            c->sp = (uint16_t)(val & 0xFFFEu);
+            return;
+        }
+        if (is_mdu_reg(c, a)) {
+            sys_wr8(c, a, (uint8_t)val, 0);
+            sys_wr8(c, a1, (uint8_t)(val >> 8), 0);
+            mdu_update(c, a);
+            return;
+        }
+        sys_wr8(c, a, (uint8_t)val, 1);
+        sys_wr8(c, a1, (uint8_t)(val >> 8), 1);
+        return;
+    }
+    sys_wr8(c, a, (uint8_t)val, 1);
+}
+
 /* ---- creation --------------------------------------------------------------- */
 
 rl78_cpu *rl78_create(const rl78_config *cfg)

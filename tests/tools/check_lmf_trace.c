@@ -206,6 +206,23 @@ int main(int argc, char **argv)
                 }
             }
             check(b->write_watch_remove(b, gv->addr, gv->type ? gv->type->size : 1) == 0, "write_watch_remove g_bss_uc");
+            /* 監視解除後も履歴の var_name が安全に読めること（use-after-free 防止） */
+            nw = b->write_watch_read(b, 0, wevs, 16);
+            check(nw >= 1 && wevs[0].var_name && strcmp(wevs[0].var_name, "g_bss_uc") == 0,
+                  "write_watch history var_name remains valid after remove");
+        }
+        /* ES レジスタ (0xFFFFD) 監視中も通常バス書き込みが維持されること */
+        {
+            uint8_t wv = 3, rv = 0;
+            sim_write_event es_ev[4];
+            size_t nes;
+            b->write_watch_clear(b);
+            check(b->write_watch_add(b, "TEST_ES", 0xFFFFDu, 1) == 0, "write_watch_add TEST_ES");
+            check(b->write(b, 0xFFFFDu, &wv, 1, err, sizeof err) == 0, "write TEST_ES = 3");
+            check(b->read(b, 0xFFFFDu, &rv, 1, err, sizeof err) == 0 && rv == 3, "TEST_ES updated to 3 under watch");
+            nes = b->write_watch_read(b, 0, es_ev, 4);
+            check(nes >= 1 && es_ev[nes - 1].new_val == 3, "TEST_ES write event recorded new_val == 3");
+            check(b->write_watch_remove(b, 0xFFFFDu, 1) == 0, "write_watch_remove TEST_ES");
         }
     }
 

@@ -179,6 +179,7 @@ typedef struct {
 } nat_ww_t;
 
 typedef struct {
+    char *owned_name;
     sim_call_frame frames[NAT_WW_STACK_CAP];
     size_t nframes;
     int32_t path_lids[NAT_WW_PATH_CAP];
@@ -458,7 +459,10 @@ static void nat_free(nat *z)
     for (i = 0; i < z->nwwatches; i++) free(z->wwatches[i].name);
     if (z->wdetails) {
         size_t k;
-        for (k = 0; k < NAT_WEV_CAP; k++) free(z->wdetails[k].cycle_lids);
+        for (k = 0; k < NAT_WEV_CAP; k++) {
+            free(z->wdetails[k].owned_name);
+            free(z->wdetails[k].cycle_lids);
+        }
         free(z->wdetails);
     }
     free(z->ww_cycle_seen);
@@ -2013,6 +2017,8 @@ static void b_write_watch_clear(sim_backend *b)
     size_t i;
     if (z->wdetails) {
         for (i = 0; i < NAT_WEV_CAP; i++) {
+            free(z->wdetails[i].owned_name);
+            z->wdetails[i].owned_name = NULL;
             free(z->wdetails[i].cycle_lids);
             z->wdetails[i].cycle_lids = NULL;
             z->wdetails[i].ncycle = 0;
@@ -3520,6 +3526,9 @@ static void host_write_post(const void *dst, unsigned int size, unsigned int uni
         if (z->wdetails) {
             nat_wev_detail_t *dt = &z->wdetails[pos];
             size_t k, nf = 0, nc = 0;
+            free(dt->owned_name);
+            dt->owned_name = sim_xstrdup(w->name ? w->name : "");
+            z->wevents[pos].var_name = dt->owned_name;
             free(dt->cycle_lids);
             dt->cycle_lids = NULL;
             dt->frames[nf].file_id = fid;

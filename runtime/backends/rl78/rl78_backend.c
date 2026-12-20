@@ -60,6 +60,7 @@ typedef struct {
 } rl78_shadow_frame_t;
 
 typedef struct {
+    char *owned_name;
     sim_call_frame frames[WW_STACK_CAP];
     size_t nframes;
     int32_t path_lids[WW_PATH_CAP];
@@ -1133,11 +1134,9 @@ static void b_dbg_request_pause(sim_backend *b)
 
 static uint64_t peek_u64_le(rl78_cpu *cpu, uint32_t addr, uint32_t size)
 {
-    uint8_t buf[8] = {0};
     uint64_t v = 0;
     uint32_t n = size > 8 ? 8 : size, i;
-    rl78_peek(cpu, addr, buf, n);
-    for (i = n; i > 0; i--) v = (v << 8) | buf[i - 1];
+    for (i = n; i > 0; i--) v = (v << 8) | rl78_bus_read8(cpu, addr + (i - 1));
     return v;
 }
 
@@ -1155,7 +1154,6 @@ static int32_t find_line_at_or_before(const be_t *z, uint32_t pc)
 static void on_watch_write(void *ctx, rl78_cpu *cpu, uint32_t addr, uint32_t val, int size)
 {
     be_t *z = ctx;
-    uint8_t bytes[2];
     uint64_t old_vals[MAX_WRITE_WATCHES];
     int hit_idx[MAX_WRITE_WATCHES];
     int nhit = 0, i;
@@ -1167,9 +1165,7 @@ static void on_watch_write(void *ctx, rl78_cpu *cpu, uint32_t addr, uint32_t val
             hit_idx[nhit++] = i;
         }
     }
-    bytes[0] = (uint8_t)(val & 0xFFu);
-    bytes[1] = (uint8_t)((val >> 8) & 0xFFu);
-    rl78_load(cpu, addr, bytes, size == 2 ? 2 : 1);
+    rl78_bus_write(cpu, addr, val, size == 2 ? 2 : 1);
     if (!nhit || !z->wevents) return;
     {
         uint32_t pc = rl78_get_reg(cpu, RL78_REG_PC);
@@ -1203,6 +1199,9 @@ static void on_watch_write(void *ctx, rl78_cpu *cpu, uint32_t addr, uint32_t val
             if (z->wdetails) {
                 rl78_wev_detail_t *dt = &z->wdetails[pos];
                 size_t k, nf = 0, nc = 0;
+                free(dt->owned_name);
+                dt->owned_name = sim_xstrdup(w->name ? w->name : "");
+                z->wevents[pos].var_name = dt->owned_name;
                 free(dt->cycle_lids);
                 dt->cycle_lids = NULL;
                 /* コールスタック: [0]=書き換え地点, [1..]=呼び出し元を浅い方へ */
@@ -1354,6 +1353,8 @@ static void b_write_watch_clear(sim_backend *b)
     size_t i;
     if (z->wdetails) {
         for (i = 0; i < WRITE_EVENT_CAP; i++) {
+            free(z->wdetails[i].owned_name);
+            z->wdetails[i].owned_name = NULL;
             free(z->wdetails[i].cycle_lids);
             z->wdetails[i].cycle_lids = NULL;
             z->wdetails[i].ncycle = 0;
@@ -1547,7 +1548,10 @@ static void be_free(be_t *z)
     }
     if (z->wdetails) {
         size_t i;
-        for (i = 0; i < WRITE_EVENT_CAP; i++) free(z->wdetails[i].cycle_lids);
+        for (i = 0; i < WRITE_EVENT_CAP; i++) {
+            free(z->wdetails[i].owned_name);
+            free(z->wdetails[i].cycle_lids);
+        }
         free(z->wdetails);
     }
     free(z->ww_cycle_seen);
