@@ -215,7 +215,7 @@ static void parse_metadata(const char *text, size_t len, md_tab *t)
                         nd->parent_md = extract_md_ref(line, lend, "scope: ");
                         nd->file_md = -1;
                     }
-                } else if (strstr(line, "!DILocalVariable(")) {
+                } else if (strstr(line, "!DILocalVariable(") && !strstr(line, "DIFlagArtificial")) {
                     md_node *nd = md_slot(t, (size_t)id);
                     if (nd) {
                         nd->kind = MD_LOCAL_VAR;
@@ -244,12 +244,18 @@ static void parse_metadata(const char *text, size_t len, md_tab *t)
                         nd->parent_md = strstr(line, "DW_TAG_pointer_type") ? -1 : extract_md_ref(line, lend, "baseType: ");
                         nd->file_md = -1;
                     }
-                } else if (strstr(line, "!DICompositeType(") && strstr(line, "DW_TAG_enumeration_type")) {
+                } else if (strstr(line, "!DICompositeType(")) {
                     md_node *nd = md_slot(t, (size_t)id);
                     if (nd) {
                         nd->kind = MD_TYPE;
-                        nd->line = 0;
-                        nd->parent_md = extract_md_ref(line, lend, "baseType: ");
+                        if (strstr(line, "DW_TAG_enumeration_type")) {
+                            nd->line = 0;
+                            nd->parent_md = extract_md_ref(line, lend, "baseType: ");
+                        } else {
+                            /* 配列・構造体・共用体などの集約型はスカラー登録から除外するためのフラグ (8) を付与 */
+                            nd->line = 8u;
+                            nd->parent_md = -1;
+                        }
                         nd->file_md = -1;
                     }
                 }
@@ -448,9 +454,10 @@ static int parse_alloca_inst(const char *p, const char *le, char *reg_out, size_
     te = ts;
     while (te < le && *te != ',' && *te != ' ' && *te != '\t') te++;
     if (te == ts) return 0;
-    /* 配列 alloca ([N x ...]) や構造体 (%struct...) は対象外、スカラーのみ */
+    /* 配列 alloca ([N x ...]) や構造体 (%struct...)、動的要素数付き VLA (alloca i32, i64 %n) は対象外、スカラーのみ */
     {
         size_t tn = (size_t)(te - ts);
+        const char *rest = te;
         if (tn == 2 && !memcmp(ts, "i8", 2)) sz = 1;
         else if (tn == 3 && !memcmp(ts, "i16", 3)) sz = 2;
         else if (tn == 3 && !memcmp(ts, "i32", 3)) sz = 4;
@@ -459,6 +466,16 @@ static int parse_alloca_inst(const char *p, const char *le, char *reg_out, size_
         else if (tn == 6 && !memcmp(ts, "double", 6)) sz = 8;
         else if (tn == 3 && !memcmp(ts, "ptr", 3)) sz = 8;
         else return 0;
+        while (rest < le && (*rest == ' ' || *rest == '\t')) rest++;
+        if (rest < le && *rest == ',') {
+            rest++;
+            while (rest < le && (*rest == ' ' || *rest == '\t')) rest++;
+            if (rest < le && *rest != '!' &&
+                !starts_with_word(rest, le, "align") &&
+                !starts_with_word(rest, le, "addrspace")) {
+                return 0;
+            }
+        }
     }
     memcpy(reg_out, q, n);
     reg_out[n] = 0;
@@ -746,7 +763,10 @@ int native_trace_instrument(const char *text, size_t len, uint32_t unit_tag,
                     if (strcmp(allocas[ai].reg, lv_reg) == 0) {
                         const char *vname = md.a[lv_md].path;
                         size_t vlen = strlen(vname);
-                        uint32_t fl = (md.a[lv_md].line ? 1u : 0u) | resolve_type_flags(&md, md.a[lv_md].file_md);
+                        uint32_t tfl = resolve_type_flags(&md, md.a[lv_md].file_md);
+                        uint32_t fl;
+                        if (tfl & 8u) break; /* 集約型（配列・構造体・共用体）は登録対象外 */
+                        fl = (md.a[lv_md].line ? 1u : 0u) | tfl;
                         uint32_t smin = 0, smax = 0;
                         int sc_id = md.a[lv_md].parent_md;
                         /* !DILexicalBlock (func == NULL) 内の変数はそのブロックの行範囲を付与する */
