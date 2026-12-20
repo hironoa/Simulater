@@ -2891,25 +2891,37 @@ static void api_locals(sim_sock s)
 static void api_peek(sim_sock s, req_t *r)
 {
     sj_value *doc, *arr, *el;
+    const char *scope_file, *scope_func;
     sim_buf b;
     int first = 1, count = 0;
     doc = sj_parse(r->body ? r->body : "", r->body_len, NULL, 0);
     if (!doc || doc->type != SJ_OBJ) { sj_free(doc); send_error(s, 400, "JSON が不正です"); return; }
     arr = sj_get(doc, "names");
     if (!arr || arr->type != SJ_ARR) { sj_free(doc); send_error(s, 400, "names 配列を指定してください"); return; }
+    scope_file = sj_get_str(doc, "file", "");
+    scope_func = sj_get_str(doc, "func", "");
     sim_buf_init(&b);
     sim_mutex_lock(G.mu);
     sim_buf_printf(&b, "{\"step\":%llu,\"values\":{", (unsigned long long)G.step);
     for (el = arr->child; el && count < 128; el = el->next) {
         const char *nm;
-        char err[256], tn[256];
-        sim_ref *ref;
+        char err[256], tn[256], cand[512];
+        sim_ref *ref = NULL;
         const sim_type *t;
         double v = 0;
         if (el->type != SJ_STR || !el->str || !el->str[0] || strlen(el->str) > 256) continue;
         nm = el->str;
         count++;
-        ref = sim_ref_parse_symbol(G.c, nm, err, sizeof err);
+        /* スコープ優先順: 関数内 static (func@name) -> ファイル内 static (file/name) -> 無修飾 (グローバル/SFR) */
+        if (!strchr(nm, '@') && !strchr(nm, '/')) {
+            if (scope_func[0] && snprintf(cand, sizeof cand, "%s@%s", scope_func, nm) < (int)sizeof cand) {
+                ref = sim_ref_parse_symbol(G.c, cand, err, sizeof err);
+            }
+            if (!ref && scope_file[0] && snprintf(cand, sizeof cand, "%s/%s", scope_file, nm) < (int)sizeof cand) {
+                ref = sim_ref_parse_symbol(G.c, cand, err, sizeof err);
+            }
+        }
+        if (!ref) ref = sim_ref_parse_symbol(G.c, nm, err, sizeof err);
         if (!ref) continue;
         if (sim_ref_prefix(ref) != 0 || !scalar_t(sim_ref_type(ref))) {
             sim_ref_free(ref);

@@ -46,7 +46,7 @@ export interface TraceStoreState {
   sendDebugAction: (api: SimApi, action: DebugAction) => Promise<void>;
   refreshState: (api: SimApi, resetSeq?: boolean) => Promise<void>;
   refreshLocals: (api: SimApi) => Promise<void>;
-  refreshPeek: (api: SimApi, names: string[]) => Promise<void>;
+  refreshPeek: (api: SimApi, names: string[], scope?: { file?: string; func?: string }) => Promise<void>;
   onTraceSignal: (api: SimApi, msg: TraceMessage) => void;
   jumpTo: (api: SimApi, fileId: number, line: number) => void;
 }
@@ -229,13 +229,13 @@ export const useTraceStore = create<TraceStoreState>((set, get) => ({
     } catch { /* ignore */ }
   },
 
-  refreshPeek: async (api, names) => {
+  refreshPeek: async (api, names, scope) => {
     if (names.length === 0) {
       set({ peekValues: {} });
       return;
     }
     try {
-      const res = await api.peek(names);
+      const res = await api.peek(names, scope);
       set({ peekValues: res.values });
     } catch { /* ignore */ }
   },

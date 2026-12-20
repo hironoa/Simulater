@@ -445,7 +445,8 @@ export function createApi(base = "", fetchImpl: FetchLike = (input, init) => fet
     postWriteWatch: (req: { action: "add" | "remove" | "clear"; name?: string }) =>
       post<WriteWatchResult>("/api/write-watch", req),
     locals: () => json<LocalsResult>("/api/locals"),
-    peek: (names: string[]) => post<PeekResult>("/api/peek", { names }),
+    peek: (names: string[], scope?: { file?: string; func?: string }) =>
+      post<PeekResult>("/api/peek", { names, ...(scope?.file ? { file: scope.file } : {}), ...(scope?.func ? { func: scope.func } : {}) }),
   };
 }
 

@@ -217,12 +217,16 @@ export function SourceTracePanel() {
     return Array.from(seen);
   }, [currentSource]);
 
-  // 一時停止・ブレーク停止・ステップ変化時に /api/peek を取得
+  // 一時停止・ブレーク停止・ステップ変化時に /api/peek を取得（ファイル内/関数内 static も解決）
   useEffect(() => {
     if (!showValues || fileIdentifiers.length === 0) return;
     if (simRunning && !debug.paused) return;
-    void useTraceStore.getState().refreshPeek(live.api, fileIdentifiers);
-  }, [showValues, fileIdentifiers, simRunning, simStep, debug.paused, debug.fileId, debug.line, live.api]);
+    const scope = {
+      file: currentSource?.name ? baseFileName(currentSource.name) : undefined,
+      func: debug.paused && debug.func ? debug.func : undefined,
+    };
+    void useTraceStore.getState().refreshPeek(live.api, fileIdentifiers, scope);
+  }, [showValues, fileIdentifiers, simRunning, simStep, debug.paused, debug.fileId, debug.line, debug.func, currentSource?.name, live.api]);
 
   // ブレーク停止時にローカル変数も確実に取得
   useEffect(() => {
