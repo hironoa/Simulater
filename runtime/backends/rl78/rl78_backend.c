@@ -572,6 +572,8 @@ static void record_src_line(be_t *z, uint32_t pc)
     }
 }
 
+static int32_t find_line_at_or_before(const be_t *z, uint32_t pc);
+
 static int check_line_debug(be_t *z, uint32_t pc, char *err, size_t errlen)
 {
     int32_t lid;
@@ -580,7 +582,8 @@ static int check_line_debug(be_t *z, uint32_t pc, char *err, size_t errlen)
     const char *reason = NULL;
     if (!z->dbg_cb || !z->pc_to_line || pc >= 0x100000u) return 0;
     lid = z->pc_to_line[pc];
-    if (lid < 0 || lid == z->dbg_last_lid) return 0;
+    if (lid < 0 && z->dbg_mode == SIM_DBG_PAUSE) lid = find_line_at_or_before(z, pc);
+    if (lid < 0 || (lid == z->dbg_last_lid && z->dbg_mode != SIM_DBG_PAUSE)) return 0;
     z->dbg_last_lid = lid;
     sp = rl78_get_reg(z->cpu, RL78_REG_SP);
     if (z->line_bp && z->line_bp[lid]) {
