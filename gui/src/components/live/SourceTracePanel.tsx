@@ -254,17 +254,38 @@ export function SourceTracePanel() {
     return Array.from(seen);
   }, [currentSource]);
 
-  // 一時停止・ブレーク停止・ステップ変化時に /api/peek を取得（ファイル内/関数内 static も解決）
+  // 停止中関数本体の行範囲 [startLine, endLine]（停止中ファイルを表示しているときのみ）
+  const pausedFuncRange = useMemo<[number, number] | null>(() => {
+    if (!debug.paused || selectedFileId !== debug.fileId || !currentSource || currentSource.error) return null;
+    return findEnclosingFunctionRange(currentSource.lines, debug.line);
+  }, [debug.paused, debug.fileId, debug.line, selectedFileId, currentSource]);
+
+  // 一時停止・ブレーク停止・ステップ変化時に /api/peek を取得
+  // - ファイル全体の識別子は file スコープのみ（グローバル/SFR/ファイル内 static）
+  // - 停止中関数内の識別子は "func@name" として関数内 static も併せて照会し、別関数へ漏らさない
   useEffect(() => {
     if (!showValues || fileIdentifiers.length === 0) return;
     if (simRunning && !debug.paused) return;
-    const inPausedFile = debug.paused && selectedFileId === debug.fileId;
+    const names: string[] = [...fileIdentifiers];
+    if (pausedFuncRange && debug.func && currentSource && !currentSource.error) {
+      const funcSeen = new Set<string>();
+      for (let ln = pausedFuncRange[0]; ln <= pausedFuncRange[1]; ln++) {
+        const line = currentSource.lines[ln - 1];
+        if (!line) continue;
+        const matches = stripLineComment(line).match(IDENT_RE);
+        if (!matches) continue;
+        for (const id of matches) {
+          if (C_KEYWORDS.has(id) || funcSeen.has(id)) continue;
+          funcSeen.add(id);
+          if (names.length < 128) names.push(`${debug.func}@${id}`);
+        }
+      }
+    }
     const scope = {
       file: currentSource?.name ? baseFileName(currentSource.name) : undefined,
-      func: inPausedFile && debug.func ? debug.func : undefined,
     };
-    void useTraceStore.getState().refreshPeek(live.api, fileIdentifiers, scope);
-  }, [showValues, fileIdentifiers, simRunning, simStep, debug.paused, debug.fileId, debug.line, debug.func, selectedFileId, currentSource?.name, live.api]);
+    void useTraceStore.getState().refreshPeek(live.api, names, scope);
+  }, [showValues, fileIdentifiers, simRunning, simStep, debug.paused, debug.fileId, debug.line, debug.func, selectedFileId, pausedFuncRange, currentSource, live.api]);
 
   // ブレーク停止時にローカル変数も確実に取得
   useEffect(() => {
@@ -272,8 +293,8 @@ export function SourceTracePanel() {
     void useTraceStore.getState().refreshLocals(live.api);
   }, [debug.paused, debug.fileId, debug.line, live.api]);
 
-  // 変数名 -> 表示情報（ファイル全体のグローバル/static/波形ステップ値と、停止中関数内のローカル値を分離）
-  const { varMap, localVarMap, pausedFuncRange } = useMemo(() => {
+  // 変数名 -> 表示情報（ファイル全体のグローバル/static/波形ステップ値と、停止中関数内のローカル/関数内 static を分離）
+  const { varMap, localVarMap } = useMemo(() => {
     const map = new Map<string, VarBadge>();
     const lmap = new Map<string, VarBadge>();
     const curFile = currentSource?.name;
@@ -284,9 +305,23 @@ export function SourceTracePanel() {
       seriesToRaw.set(short, raw);
     }
 
-    // 1. 現在値 (/api/peek)
+    // 1. 現在値 (/api/peek) — "func@name" 形式の関数内 static は停止中関数専用の lmap へ入れる
     for (const [name, pv] of Object.entries(peekValues)) {
       const txt = formatNum(pv.value);
+      const atIdx = name.indexOf("@");
+      if (atIdx > 0) {
+        const fnPart = name.slice(0, atIdx);
+        const idPart = name.slice(atIdx + 1);
+        if (debug.paused && selectedFileId === debug.fileId && debug.func === fnPart && idPart) {
+          lmap.set(idPart, {
+            name: idPart,
+            text: txt,
+            detail: `${name} = ${txt}${pv.type ? ` (${pv.type})` : ""} [関数内 static]`,
+            kind: "now",
+          });
+        }
+        continue;
+      }
       map.set(name, {
         name,
         text: txt,
@@ -329,10 +364,8 @@ export function SourceTracePanel() {
         }
       }
     }
-    // 3. ブレーク停止中の自動ローカル変数・引数（停止中ファイルの停止中関数行範囲のみへ適用）
-    let range: [number, number] | null = null;
-    if (debug.paused && selectedFileId === debug.fileId && locals.length > 0 && currentSource && !currentSource.error) {
-      range = findEnclosingFunctionRange(currentSource.lines, debug.line);
+    // 3. ブレーク停止中の自動ローカル変数・引数（停止中ファイルの停止中関数行範囲のみへ適用・最優先）
+    if (pausedFuncRange && locals.length > 0) {
       for (const loc of locals) {
         const role = loc.isParam ? "引数" : "ローカル";
         const hexPart = loc.hex ? ` (${loc.hex})` : "";
@@ -345,8 +378,8 @@ export function SourceTracePanel() {
         });
       }
     }
-    return { varMap: map, localVarMap: lmap, pausedFuncRange: range };
-  }, [peekValues, liveValues, liveWatch, liveInputs, writePathHighlight, chartData, debug.paused, debug.fileId, debug.line, selectedFileId, locals, currentSource]);
+    return { varMap: map, localVarMap: lmap };
+  }, [peekValues, liveValues, liveWatch, liveInputs, writePathHighlight, chartData, debug.paused, debug.fileId, debug.func, selectedFileId, pausedFuncRange, locals, currentSource]);
 
   const { hitMap, maxTotalHits } = useMemo(() => {
     const map = new Map<number, { hits: number; totalHits: number; lastCycle: number }>();

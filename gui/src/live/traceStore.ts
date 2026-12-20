@@ -55,6 +55,7 @@ const MAX_CLIENT_EVENTS = 2000;
 let pollTimer: ReturnType<typeof setTimeout> | null = null;
 let pollBusy = false;
 let pollAgain = false;
+let peekReqSeq = 0;
 
 export const useTraceStore = create<TraceStoreState>((set, get) => ({
   panelOpen: false,
@@ -107,7 +108,13 @@ export const useTraceStore = create<TraceStoreState>((set, get) => ({
   },
 
   selectFile: async (api, fileId) => {
-    set({ selectedFileId: fileId });
+    const prevId = get().selectedFileId;
+    if (prevId !== fileId) {
+      peekReqSeq++;
+      set({ selectedFileId: fileId, peekValues: {} });
+    } else {
+      set({ selectedFileId: fileId });
+    }
     if (get().sources[fileId]) return;
     const info = get().files.find((f) => f.id === fileId);
     try {
@@ -230,12 +237,14 @@ export const useTraceStore = create<TraceStoreState>((set, get) => ({
   },
 
   refreshPeek: async (api, names, scope) => {
+    const seq = ++peekReqSeq;
     if (names.length === 0) {
       set({ peekValues: {} });
       return;
     }
     try {
       const res = await api.peek(names, scope);
+      if (seq !== peekReqSeq) return;
       set({ peekValues: res.values });
     } catch { /* ignore */ }
   },
