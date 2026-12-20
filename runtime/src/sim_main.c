@@ -520,6 +520,7 @@ typedef struct {
     char *file;
     int is_float;
     int is_signed;
+    int is_ptr;
     uint32_t size;
     uint8_t bit_width; /* 0 なら size * 8 */
     uint64_t raw;
@@ -576,7 +577,8 @@ static int read_bitfield_raw(sim_backend *b, uint64_t base_addr, int32_t bit_off
 
 static void push_diff_snap(diff_var_snap_t **arr, size_t *cnt, size_t *cap,
                            const char *name, const char *file,
-                           int is_float, int is_signed, uint32_t size, uint8_t bit_width, uint64_t raw)
+                           int is_float, int is_signed, int is_ptr,
+                           uint32_t size, uint8_t bit_width, uint64_t raw)
 {
     diff_var_snap_t *s;
     if (*cnt >= *cap) {
@@ -588,6 +590,7 @@ static void push_diff_snap(diff_var_snap_t **arr, size_t *cnt, size_t *cap,
     s->file = sim_xstrdup(file ? file : "");
     s->is_float = is_float;
     s->is_signed = is_signed;
+    s->is_ptr = is_ptr;
     s->size = size;
     s->bit_width = bit_width;
     s->raw = raw;
@@ -623,16 +626,18 @@ static void collect_diff_type(sim_backend *b, const char *name, const char *file
             char child[512];
             if (read_addr_raw(b, addr + off, 1, &raw)) continue;
             snprintf(child, sizeof child, "%s[+%u]", name, off);
-            push_diff_snap(arr, cnt, cap, child, file, 0, 0, 1, 0, raw);
+            push_diff_snap(arr, cnt, cap, child, file, 0, 0, 0, 1, 0, raw);
         }
         return;
     }
-    if (t->kind == SIM_T_INT || t->kind == SIM_T_UINT || t->kind == SIM_T_BOOL || t->kind == SIM_T_FLOAT) {
+    if (t->kind == SIM_T_INT || t->kind == SIM_T_UINT || t->kind == SIM_T_BOOL ||
+        t->kind == SIM_T_FLOAT || t->kind == SIM_T_PTR) {
         uint64_t raw = 0;
         if (t->size < 1 || t->size > 8) return;
         if (read_addr_raw(b, addr, t->size, &raw)) return;
         push_diff_snap(arr, cnt, cap, name, file,
-                       t->kind == SIM_T_FLOAT, t->kind == SIM_T_INT, t->size, 0, raw);
+                       t->kind == SIM_T_FLOAT, t->kind == SIM_T_INT, t->kind == SIM_T_PTR,
+                       t->size, 0, raw);
         return;
     }
     if ((t->kind == SIM_T_STRUCT || t->kind == SIM_T_UNION) && t->members && t->nmembers > 0) {
@@ -650,7 +655,7 @@ static void collect_diff_type(sim_backend *b, const char *name, const char *file
                 if (mb->type->is_const) continue;
                 if (read_bitfield_raw(b, addr, mb->bit_offset, mb->bit_size, &raw)) continue;
                 push_diff_snap(arr, cnt, cap, child, file,
-                               0, mb->type->kind == SIM_T_INT,
+                               0, mb->type->kind == SIM_T_INT, 0,
                                (mb->bit_size + 7u) / 8u, (uint8_t)mb->bit_size, raw);
             } else {
                 collect_diff_type(b, child, file, addr + mb->offset, mb->type,
@@ -791,6 +796,9 @@ static void on_diff_row_b(void *ctx, sim_ctx *c, const char *func, int row_index
         dc->compared_vars++;
         if (va->text_val && vb->text_val)
             is_diff = strcmp(va->text_val, vb->text_val) != 0;
+        else if (va->is_ptr && vb->is_ptr && va->size != vb->size)
+            /* 異なるアドレス幅間（LMF vs native）では NULL / 非 NULL の一致で比較 */
+            is_diff = ((va->raw == 0) != (vb->raw == 0));
         else
             is_diff = (vb->raw != va->raw);
         if (is_diff) {

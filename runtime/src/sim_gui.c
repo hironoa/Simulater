@@ -2326,11 +2326,11 @@ static void json_breakpoints(sim_buf *b)
     size_t i, n = 0;
     sim_bp_loc *bps = NULL;
     if (G.b->bp_list) {
-        n = G.b->bp_list(G.b, NULL, 0);
-        if (n > 0) {
-            if (n > 1024) n = 1024;
-            bps = sim_xmalloc(n * sizeof *bps);
-            n = G.b->bp_list(G.b, bps, n);
+        size_t cap = G.b->bp_list(G.b, NULL, 0);
+        if (cap > 0) {
+            bps = sim_xmalloc(cap * sizeof *bps);
+            n = G.b->bp_list(G.b, bps, cap);
+            if (n > cap) n = cap;
         }
     }
     sim_buf_addc(b, '[');
