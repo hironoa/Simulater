@@ -62,6 +62,8 @@ typedef struct {
     int file_md;       /* MD_SCOPE: !DIFile の番号 (-1 = なし) / MD_LOCAL_VAR: type_md */
     int parent_md;     /* MD_SCOPE / MD_LOC: scope の番号 (-1 = なし) / MD_TYPE: baseType */
     uint32_t line;     /* MD_LOC: 行番号 / MD_LOCAL_VAR: is_param / MD_TYPE: flags (bit1=signed, bit2=float) */
+    uint32_t min_line; /* MD_SCOPE: 字句ブロック内の最小行番号 */
+    uint32_t max_line; /* MD_SCOPE: 字句ブロック内の最大行番号 */
 } md_node;
 
 typedef struct {
@@ -221,7 +223,7 @@ static void parse_metadata(const char *text, size_t len, md_tab *t)
                         nd->path = extract_quoted(line, lend, "name: ");
                         nd->file_md = extract_md_ref(line, lend, "type: ");
                         nd->line = strstr(line, "arg: ") ? 1u : 0u;
-                        nd->parent_md = -1;
+                        nd->parent_md = extract_md_ref(line, lend, "scope: ");
                     }
                 } else if (strstr(line, "!DIBasicType(")) {
                     md_node *nd = md_slot(t, (size_t)id);
@@ -247,6 +249,24 @@ static void parse_metadata(const char *text, size_t len, md_tab *t)
             }
         }
         p = nl ? nl + 1 : end;
+    }
+    /* 全 MD_LOC の行番号を親チェーンの各 MD_SCOPE (字句ブロック) の [min_line, max_line] へ集計する */
+    {
+        size_t i;
+        for (i = 0; i < t->cap; i++) {
+            uint32_t ln;
+            int cur, guard = 0;
+            if (t->a[i].kind != MD_LOC || t->a[i].line == 0) continue;
+            ln = t->a[i].line;
+            cur = t->a[i].parent_md;
+            while (cur >= 0 && (size_t)cur < t->cap && guard++ < 64) {
+                md_node *sc = &t->a[cur];
+                if (sc->kind != MD_SCOPE) break;
+                if (sc->min_line == 0 || ln < sc->min_line) sc->min_line = ln;
+                if (ln > sc->max_line) sc->max_line = ln;
+                cur = sc->parent_md;
+            }
+        }
     }
 }
 
@@ -719,13 +739,21 @@ int native_trace_instrument(const char *text, size_t len, uint32_t unit_tag,
                         const char *vname = md.a[lv_md].path;
                         size_t vlen = strlen(vname);
                         uint32_t fl = (md.a[lv_md].line ? 1u : 0u) | resolve_type_flags(&md, md.a[lv_md].file_md);
+                        uint32_t smin = 0, smax = 0;
+                        int sc_id = md.a[lv_md].parent_md;
+                        /* !DILexicalBlock (func == NULL) 内の変数はそのブロックの行範囲を付与する */
+                        if (sc_id >= 0 && (size_t)sc_id < md.cap && md.a[sc_id].kind == MD_SCOPE &&
+                            (!md.a[sc_id].func || !md.a[sc_id].func[0]) && md.a[sc_id].min_line > 0) {
+                            smin = md.a[sc_id].min_line;
+                            smax = md.a[sc_id].max_line;
+                        }
                         unsigned int id = ++lv_seq;
                         sim_buf_printf(&lv_globals,
                                        "@.sim_lv.%u = private unnamed_addr constant [%zu x i8] c\"%s\\00\"\n",
                                        id, vlen + 1, vname);
                         sim_buf_printf(out,
-                                       "  call void @__sim_trace_local(ptr %s, i32 %u, i32 %u, ptr @.sim_lv.%u)\n",
-                                       lv_reg, allocas[ai].size, fl, id);
+                                       "  call void @__sim_trace_local(ptr %s, i32 %u, i32 %u, ptr @.sim_lv.%u, i32 %u, i32 %u)\n",
+                                       lv_reg, allocas[ai].size, fl, id, smin, smax);
                         any_inserted = 1;
                         break;
                     }
@@ -744,7 +772,7 @@ int native_trace_instrument(const char *text, size_t len, uint32_t unit_tag,
         sim_buf_adds(out, "\ndeclare void @__sim_trace_enter()\n"
                           "declare void @__sim_trace_leave()\n"
                           "declare void @__sim_trace_line(i32, i32)\n"
-                          "declare void @__sim_trace_local(ptr, i32, i32, ptr)\n"
+                          "declare void @__sim_trace_local(ptr, i32, i32, ptr, i32, i32)\n"
                           "declare void @__sim_trace_store_pre(ptr, i32, i32, i32)\n"
                           "declare void @__sim_trace_store_post(ptr, i32, i32, i32)\n");
     }

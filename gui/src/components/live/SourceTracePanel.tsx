@@ -208,7 +208,7 @@ export function SourceTracePanel() {
       const matches = code.match(IDENT_RE);
       if (!matches) continue;
       for (const id of matches) {
-        if (id.length < 2 || C_KEYWORDS.has(id)) continue;
+        if (C_KEYWORDS.has(id)) continue;
         seen.add(id);
         if (seen.size >= 128) break;
       }
@@ -221,12 +221,13 @@ export function SourceTracePanel() {
   useEffect(() => {
     if (!showValues || fileIdentifiers.length === 0) return;
     if (simRunning && !debug.paused) return;
+    const inPausedFile = debug.paused && selectedFileId === debug.fileId;
     const scope = {
       file: currentSource?.name ? baseFileName(currentSource.name) : undefined,
-      func: debug.paused && debug.func ? debug.func : undefined,
+      func: inPausedFile && debug.func ? debug.func : undefined,
     };
     void useTraceStore.getState().refreshPeek(live.api, fileIdentifiers, scope);
-  }, [showValues, fileIdentifiers, simRunning, simStep, debug.paused, debug.fileId, debug.line, debug.func, currentSource?.name, live.api]);
+  }, [showValues, fileIdentifiers, simRunning, simStep, debug.paused, debug.fileId, debug.line, debug.func, selectedFileId, currentSource?.name, live.api]);
 
   // ブレーク停止時にローカル変数も確実に取得
   useEffect(() => {
@@ -282,8 +283,8 @@ export function SourceTracePanel() {
         }
       }
     }
-    // 3. ブレーク停止中の自動ローカル変数・引数（最優先）
-    if (debug.paused && locals.length > 0) {
+    // 3. ブレーク停止中の自動ローカル変数・引数（停止中ファイルを表示しているときのみ最優先）
+    if (debug.paused && selectedFileId === debug.fileId && locals.length > 0) {
       for (const loc of locals) {
         const role = loc.isParam ? "引数" : "ローカル";
         const hexPart = loc.hex ? ` (${loc.hex})` : "";
@@ -297,7 +298,7 @@ export function SourceTracePanel() {
       }
     }
     return map;
-  }, [peekValues, liveValues, writePathHighlight, chartData, debug.paused, locals, currentSource?.name]);
+  }, [peekValues, liveValues, writePathHighlight, chartData, debug.paused, debug.fileId, selectedFileId, locals, currentSource?.name]);
 
   const { hitMap, maxTotalHits } = useMemo(() => {
     const map = new Map<number, { hits: number; totalHits: number; lastCycle: number }>();

@@ -310,9 +310,12 @@ typedef struct {
         uint32_t size;
         uint32_t flags;
         const char *name;
+        uint32_t min_line;
+        uint32_t max_line;
     } lv_frames[NAT_WW_STACK_CAP][32];
     int lv_counts[NAT_WW_STACK_CAP];
     int lv_cur_depth;
+    uint32_t lv_cur_line;
 } nat;
 
 /* ---- 小物 ---- */
@@ -3424,6 +3427,7 @@ static void host_trace_line(unsigned int unit_tag, int local_id, int depth)
             st.line = sl->line;
             st.func = sl->func ? sl->func : "";
             st.reason = reason;
+            z->lv_cur_line = sl->line;
             /* ブレーク停止中はタイムアウト監視を一時停止 */
             g_in_call = 0;
             g_deadline = 0;
@@ -3472,7 +3476,8 @@ static void host_leave(int depth)
     if (z->ww_depth) z->ww_depth--;
 }
 
-static void host_local(const void *addr, unsigned int size, unsigned int flags, const char *name, int depth)
+static void host_local(const void *addr, unsigned int size, unsigned int flags, const char *name,
+                       unsigned int min_line, unsigned int max_line, int depth)
 {
     nat *z = g_clear_nat;
     int d, c, i;
@@ -3486,6 +3491,8 @@ static void host_local(const void *addr, unsigned int size, unsigned int flags, 
             z->lv_frames[d][i].size = size;
             z->lv_frames[d][i].flags = flags;
             z->lv_frames[d][i].name = name;
+            z->lv_frames[d][i].min_line = min_line;
+            z->lv_frames[d][i].max_line = max_line;
             return;
         }
     }
@@ -3494,6 +3501,8 @@ static void host_local(const void *addr, unsigned int size, unsigned int flags, 
     z->lv_frames[d][c].size = size;
     z->lv_frames[d][c].flags = flags;
     z->lv_frames[d][c].name = name;
+    z->lv_frames[d][c].min_line = min_line;
+    z->lv_frames[d][c].max_line = max_line;
     z->lv_counts[d] = c + 1;
 }
 
@@ -3509,8 +3518,15 @@ static size_t b_read_locals(sim_backend *b, sim_local_val *out, size_t cap)
         const void *addr = z->lv_frames[d][i].addr;
         uint32_t sz = z->lv_frames[d][i].size;
         uint32_t fl = z->lv_frames[d][i].flags;
-        uint64_t raw = nat_read_u64_le((uint64_t)(uintptr_t)addr, sz);
+        uint32_t smin = z->lv_frames[d][i].min_line;
+        uint32_t smax = z->lv_frames[d][i].max_line;
+        uint64_t raw;
         double val = 0;
+        size_t target = n, k;
+        /* 内側の字句ブロックで宣言された変数は、現在停止行がそのブロック内にあるときだけ返す */
+        if (smin > 0 && z->lv_cur_line > 0 && (z->lv_cur_line < smin || z->lv_cur_line > smax))
+            continue;
+        raw = nat_read_u64_le((uint64_t)(uintptr_t)addr, sz);
         if (fl & 4u) {
             if (sz == 4) { uint32_t u = (uint32_t)raw; float fv; memcpy(&fv, &u, sizeof fv); val = (double)fv; }
             else { double dv; memcpy(&dv, &raw, sizeof dv); val = dv; }
@@ -3521,17 +3537,23 @@ static size_t b_read_locals(sim_backend *b, sim_local_val *out, size_t cap)
         } else {
             val = (double)raw;
         }
-        if (out && n < cap) {
-            out[n].name = z->lv_frames[d][i].name;
-            out[n].type_name = (fl & 4u) ? (sz == 4 ? "float" : "double") : ((fl & 2u) ? "int" : "uint");
-            out[n].is_param = (fl & 1u) ? 1 : 0;
-            out[n].is_float = (fl & 4u) ? 1 : 0;
-            out[n].is_signed = (fl & 2u) ? 1 : 0;
-            out[n].size = sz;
-            out[n].raw = raw;
-            out[n].value = val;
+        /* 同名変数が外側と内側で両方有効な場合は、内側の変数を優先して上書きする */
+        if (out) {
+            for (k = 0; k < n && k < cap; k++) {
+                if (strcmp(out[k].name, z->lv_frames[d][i].name) == 0) { target = k; break; }
+            }
+            if (target < cap) {
+                out[target].name = z->lv_frames[d][i].name;
+                out[target].type_name = (fl & 4u) ? (sz == 4 ? "float" : "double") : ((fl & 2u) ? "int" : "uint");
+                out[target].is_param = (fl & 1u) ? 1 : 0;
+                out[target].is_float = (fl & 4u) ? 1 : 0;
+                out[target].is_signed = (fl & 2u) ? 1 : 0;
+                out[target].size = sz;
+                out[target].raw = raw;
+                out[target].value = val;
+            }
         }
-        n++;
+        if (target == n) n++;
     }
     return n;
 }
@@ -3651,7 +3673,7 @@ static void connect_host(nat *z)
     void (*wpost)(const void *, unsigned int, unsigned int, int) = host_write_post;
     void (*went)(int) = host_enter;
     void (*wlv)(int) = host_leave;
-    void (*hlv)(const void *, unsigned int, unsigned int, const char *, int) = host_local;
+    void (*hlv)(const void *, unsigned int, unsigned int, const char *, unsigned int, unsigned int, int) = host_local;
     g_clear_nat = z;
     if (z->host_slot) memcpy((void *)(uintptr_t)z->host_slot, &fn, sizeof fn);
     if (z->trace_host_slot) memcpy((void *)(uintptr_t)z->trace_host_slot, &tfn, sizeof tfn);
