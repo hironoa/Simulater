@@ -18,8 +18,8 @@
 
 | 項目 | 内容 |
 | --- | --- |
-| ビルド元 | `sim.exe` は `60cb3f6`（PR #81。リアルタイムソーストレース＆ブレークポイント、複数文字コード自動判別、条件トリガ停止、変数書き換え元逆引き（コールスタック・直前パス・周期内通過行）、`sim run --coverage`、`sim diff`、および全レビュー修正を含む）。`sim_gui.html` は `aac31a0`（解析パネル群・ブレーク停止時の書換履歴更新・複数ページ取得・文字コードバッジ表示を含む） |
-| ビルドした日 | 2026-12-20 |
+| ビルド元 | `38bc62a`（PR #82。RL78/LMF および `exec = native` の自動ローカル変数・引数読み出し、`GET /api/locals`・スコープ対応 `POST /api/peek`、ソーストレースの変数値インライン＆ホバー表示、書換元逆引きの `SymbolSearch` 化と波形クリック双方向連動、パネルのドラッグリサイズ、左ガター圧縮を含む） |
+| ビルドした日 | 2026-12-21 |
 | ビルド方法 | `sim.exe` は CI（GitHub Actions の `windows` ジョブ、MinGW-Builds の gcc、`build.bat` の `CC=gcc`）の成果物 `sim-windows-x64` の一番上のもの。テキストのファイルは、成果物と改行コード以外が同じであることを確かめて、リポジトリのソースの写し（LF）を置いた。`sim_gui.html` は Mac の `npm run build`（`gui/dist/sim_gui.html`）の写し |
 | 依存する DLL | Windows 標準のものだけ（KERNEL32、SHELL32、WS2_32、UCRT）。MinGW の DLL は要らない |
 | 確認 | 同じソースで、CI の `windows` ジョブおよび `macos` ジョブ（`tests/run_tests.sh` 1190 件）、GUI の `npm test` 511 件・`npm run lint` がすべて成功。この `sim.exe` そのものは手元の Windows PC では実行していない。 |
