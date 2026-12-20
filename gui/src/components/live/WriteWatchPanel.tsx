@@ -196,7 +196,8 @@ export function WriteWatchPanel() {
         placeholder="追跡する変数を検索"
         actions={[{
           label: "追跡",
-          title: "書き換え元の追跡対象に追加",
+          title: "書き換え元の追跡対象に追加（構造体・配列全体にも対応）",
+          allowAggregate: true,
           enabled: (s) => !watched.some((w) => w.name === s.name),
           onPick: (s) => void addWatch(s.name),
         }]}
