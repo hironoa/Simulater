@@ -609,13 +609,24 @@ static void push_diff_text(diff_var_snap_t **arr, size_t *cnt, size_t *cap,
     s->text_val = sim_xstrdup(text_val ? text_val : "");
 }
 
-#define DIFF_MAX_DEPTH 8
+#define DIFF_MAX_DEPTH 64
 
 static void collect_diff_type(sim_backend *b, const char *name, const char *file,
                               uint64_t addr, const sim_type *t, int is_const, int depth,
                               diff_var_snap_t **arr, size_t *cnt, size_t *cap)
 {
-    if (is_const || !t || t->is_const || depth > DIFF_MAX_DEPTH) return;
+    if (is_const || !t || t->is_const) return;
+    if (depth > DIFF_MAX_DEPTH) {
+        uint32_t off;
+        for (off = 0; off < t->size; off++) {
+            uint64_t raw = 0;
+            char child[512];
+            if (read_addr_raw(b, addr + off, 1, &raw)) continue;
+            snprintf(child, sizeof child, "%s[+%u]", name, off);
+            push_diff_snap(arr, cnt, cap, child, file, 0, 0, 1, 0, raw);
+        }
+        return;
+    }
     if (t->kind == SIM_T_INT || t->kind == SIM_T_UINT || t->kind == SIM_T_BOOL || t->kind == SIM_T_FLOAT) {
         uint64_t raw = 0;
         if (t->size < 1 || t->size > 8) return;

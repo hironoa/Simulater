@@ -2569,10 +2569,11 @@ static void api_write_watch(sim_sock s, req_t *r)
                 G.nww++;
             }
         } else if (!strcmp(act, "remove")) {
-            int i;
+            int i, j, other = -1;
             for (i = 0; i < G.nww; i++) {
                 if (!strcmp(G.ww_names[i], nm)) {
-                    G.b->write_watch_remove(G.b, G.ww_addrs[i], G.ww_sizes[i]);
+                    uint64_t rem_addr = G.ww_addrs[i];
+                    uint32_t rem_size = G.ww_sizes[i];
                     free(G.ww_names[i]);
                     for (; i + 1 < G.nww; i++) {
                         G.ww_names[i] = G.ww_names[i + 1];
@@ -2580,6 +2581,11 @@ static void api_write_watch(sim_sock s, req_t *r)
                         G.ww_sizes[i] = G.ww_sizes[i + 1];
                     }
                     G.nww--;
+                    for (j = 0; j < G.nww; j++) {
+                        if (G.ww_addrs[j] == rem_addr && G.ww_sizes[j] == rem_size) { other = j; break; }
+                    }
+                    G.b->write_watch_remove(G.b, rem_addr, rem_size);
+                    if (other >= 0) G.b->write_watch_add(G.b, G.ww_names[other], rem_addr, rem_size);
                     break;
                 }
             }
