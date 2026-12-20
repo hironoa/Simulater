@@ -9,10 +9,12 @@ import { useShallow } from "zustand/react/shallow";
 import { loadDroppedFiles } from "./utils/loadDroppedFiles";
 import { cn } from "./utils/helpers";
 import { selectLiveRunning, useLiveStore } from "./live/liveStore";
+import { useTraceStore } from "./live/traceStore";
 import { liveController } from "./live/controller";
 import { LiveBar } from "./components/live/LiveBar";
 import { LiveChart } from "./components/live/LiveChart";
 import { LivePanel } from "./components/live/LivePanel";
+import { SourceTracePanel } from "./components/live/SourceTracePanel";
 
 let liveStarted = false;
 
@@ -38,6 +40,7 @@ export default function App() {
   // 同一オリジンに sim gui がいればライブモード、いなければ従来の Viewer のまま
   const liveMode = useLiveStore((s) => s.mode);
   const showLiveChart = useLiveStore(selectLiveRunning);
+  const tracePanelOpen = useTraceStore((s) => s.panelOpen);
   useEffect(() => {
     if (liveStarted) return;
     liveStarted = true;
@@ -283,6 +286,12 @@ export default function App() {
               </div>
             )}
           </div>
+
+          {isLive && tracePanelOpen && (
+            <div className="h-[320px] flex flex-col flex-shrink-0 min-h-[160px] relative">
+              <SourceTracePanel />
+            </div>
+          )}
 
           {tablePosition === "bottom" && showTable && (
             <>

@@ -11,11 +11,16 @@ typedef struct {
     int quiet;              /* NG の詳細を出さない */
     const char *const *inputs;  /* 同じ実行で渡されたすべての入力（結果で上書きしないため。NULL 可） */
     int ninputs;
+    int no_write;           /* 1 なら結果 CSV を書き出さない（sim diff 等の内部実行用） */
+    void (*on_row_end)(void *ctx, sim_ctx *c, const char *func, int row_index,
+                       sim_ref *const *out_refs, int nout);
+    void *on_row_ctx;
 } sim_csv_opts;
 
 typedef struct {
     long total, ok, ng, nocheck;
     int errors;             /* 実行できなかったブロックの数 */
+    long call_failures;     /* 入力書込・関数呼出に失敗した行の数 */
     double seconds;         /* 対象関数の呼び出しにかかった合計時間 */
 } sim_csv_stats;
 

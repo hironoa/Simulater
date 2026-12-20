@@ -8,6 +8,72 @@ export interface SignalsResult {
   error: string;
 }
 
+export type TriggerOp = "==" | "!=" | ">" | ">=" | "<" | "<=" | "changed";
+
+export interface TriggerCond {
+  name: string;
+  op: TriggerOp;
+  value: number;
+}
+
+export interface TriggerState {
+  enabled: boolean;
+  fired: boolean;
+  firedStep: number;
+  summary: string;
+}
+
+export interface WriteWatchItem {
+  name: string;
+  addr: number;
+  size: number;
+}
+
+export interface WriteWatchEvent {
+  seq: number;
+  cycle: number;
+  varName: string;
+  oldVal: number;
+  newVal: number;
+  pc: number;
+  fileId: number;
+  line: number;
+  func: string;
+}
+
+export interface CallFrame {
+  fileId: number;
+  line: number;
+  pc: number;
+  func: string;
+}
+
+export interface PathStep {
+  fileId: number;
+  line: number;
+  func: string;
+}
+
+export interface WriteWatchDetailResult {
+  seq: number;
+  frames: CallFrame[];
+  steps: PathStep[];
+  cycleLines: PathStep[];
+}
+
+export interface WriteWatchResult {
+  supported: boolean;
+  watched: WriteWatchItem[];
+  events: WriteWatchEvent[];
+  latestSeq: number;
+}
+
+export interface TriggerConfig extends TriggerState {
+  mode: "and" | "or";
+  postSteps: number;
+  conditions: TriggerCond[];
+}
+
 export interface SimState {
   running: boolean;
   /** 失敗後、ターゲットを初期状態に戻すまで実行・書き込みを拒否する */
@@ -23,6 +89,7 @@ export interface SimState {
   pending: PendingWrite[];
   /** ステップ時の書き込み・関数呼び出しなどの誤り（無ければ空文字列） */
   error: string;
+  trigger?: TriggerState;
 }
 
 /** 反映待ちの単発書き込み。`value` は書いたセルの文字列（`"7"`、`"'A'"`、`"0x78"` など）。 */
@@ -93,6 +160,14 @@ export function parseState(msg: unknown): StateMessage | null {
   }
   if (Array.isArray(msg.inits)) out.inits = msg.inits.filter((v): v is InitValue => isObject(v) && typeof v.name === "string" && typeof v.value === "string" && (v.mode === "once" || v.mode === "every"));
   if (typeof msg.error === "string") out.error = msg.error;
+  if (isObject(msg.trigger)) {
+    out.trigger = {
+      enabled: Boolean(msg.trigger.enabled),
+      fired: Boolean(msg.trigger.fired),
+      firedStep: typeof msg.trigger.firedStep === "number" ? msg.trigger.firedStep : 0,
+      summary: typeof msg.trigger.summary === "string" ? msg.trigger.summary : "",
+    };
+  }
   const dropped = parseDropped(msg.dropped);
   if (dropped) out.dropped = dropped;
   const pending = parsePending(msg.pending);
@@ -114,7 +189,86 @@ export interface SimInfo {
   periodMs: number;
   func: string;
   functions: string[];
+  traceSupported?: boolean;
   state: StateMessage;
+}
+
+export interface SourceFileInfo {
+  id: number;
+  name: string;
+  available: boolean;
+}
+
+export interface SourceFilesResult {
+  supported: boolean;
+  files: SourceFileInfo[];
+}
+
+export interface SourceContentResult {
+  id: number;
+  name: string;
+  encoding?: string;
+  content: string;
+}
+
+export interface TraceHit {
+  fileId: number;
+  line: number;
+  hits: number;
+  totalHits: number;
+  lastCycle: number;
+}
+
+export interface TraceEvent {
+  seq: number;
+  cycle: number;
+  fileId: number;
+  line: number;
+  func: string;
+}
+
+export interface TraceConfigRequest {
+  enabled?: boolean;
+  funcFilter?: string;
+  maxEvents?: number;
+  clear?: boolean;
+}
+
+export interface TraceConfigResult {
+  enabled: boolean;
+  funcFilter: string;
+  maxEvents: number;
+}
+
+export interface DebugState {
+  paused: boolean;
+  fileId: number;
+  line: number;
+  func: string;
+  reason: string;
+}
+
+export interface BreakpointLoc {
+  fileId: number;
+  line: number;
+}
+
+export type DebugAction = "continue" | "step_into" | "step_over" | "step_out" | "pause";
+
+export interface DebugBreakpointsResult {
+  breakpoints: BreakpointLoc[];
+  debug: DebugState;
+}
+
+export interface TraceStateResult {
+  enabled: boolean;
+  step: number;
+  funcFilter: string;
+  hits: TraceHit[];
+  events: TraceEvent[];
+  latestSeq: number;
+  debug?: DebugState;
+  breakpoints?: BreakpointLoc[];
 }
 
 export type SymbolKind = "int" | "uint" | "float" | "ptr" | "struct" | "array";
@@ -245,6 +399,22 @@ export function createApi(base = "", fetchImpl: FetchLike = (input, init) => fet
       })),
     exportUrl: () => url("/api/export.csv"),
     streamUrl: () => url("/api/stream"),
+    sourceFiles: () => json<SourceFilesResult>("/api/source-files"),
+    sourceContent: (id: number) => json<SourceContentResult>(`/api/source?id=${id}`),
+    traceConfig: (cfg: TraceConfigRequest) => post<TraceConfigResult>("/api/trace/config", cfg),
+    traceState: (afterSeq = 0, onlyLast = false) =>
+      json<TraceStateResult>(`/api/trace/state?afterSeq=${afterSeq}&onlyLast=${onlyLast ? 1 : 0}`),
+    debugBreakpoints: () => json<DebugBreakpointsResult>("/api/debug/breakpoints"),
+    setBreakpoint: (fileId: number, line: number, enabled: boolean) =>
+      post<DebugBreakpointsResult>("/api/debug/breakpoint", { fileId, line, enabled }),
+    debugAction: (action: DebugAction) => post<{ ok: boolean; debug: DebugState }>("/api/debug/action", { action }),
+    getTriggers: () => json<TriggerConfig>("/api/triggers"),
+    setTriggers: (cfg: { enabled?: boolean; mode?: "and" | "or"; postSteps?: number; conditions?: TriggerCond[] }) =>
+      post<TriggerConfig>("/api/triggers", cfg),
+    getWriteWatch: (afterSeq = 0) => json<WriteWatchResult>(`/api/write-watch?afterSeq=${afterSeq}`),
+    getWriteWatchDetail: (seq: number) => json<WriteWatchDetailResult>(`/api/write-watch/detail?seq=${seq}`),
+    postWriteWatch: (req: { action: "add" | "remove" | "clear"; name?: string }) =>
+      post<WriteWatchResult>("/api/write-watch", req),
   };
 }
 
@@ -267,6 +437,7 @@ export async function detectServer(
       periodMs: info.periodMs,
       func: String(info.func ?? ""),
       functions: Array.isArray(info.functions) ? info.functions.map(String) : [],
+      traceSupported: Boolean(info.traceSupported),
       state: parseState(info.state) ?? {},
     };
   } catch {

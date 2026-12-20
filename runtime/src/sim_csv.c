@@ -517,12 +517,13 @@ static size_t run_block(sim_ctx *c, const char *path, line_t *ls, size_t n, size
             if (k + 1 < L->ncells) sim_buf_add(&row, L->cells[1 + k].p, L->cells[1 + k].n);
             free(cv);
         }
-        if (failed) { sim_buf_free(&row); copy_line(out, L); continue; }
+        if (failed) { st->call_failures++; sim_buf_free(&row); copy_line(out, L); continue; }
         /* 呼び出し */
         if (bk->exec_stats) { sim_exec_stats es; bk->exec_stats(bk, &es); clk0 = es.clocks; }
         t0 = sim_now_ns();
         if (sim_ctx_call(c, err, sizeof err)) {
             /* 暴走・未定義命令・戻らないなど: その行を NG にして続ける */
+            st->call_failures++;
             t1 = sim_now_ns();
             st->seconds += (double)(t1 - t0) / 1e9;
             report(path, L->lineno, err);
@@ -613,8 +614,15 @@ static size_t run_block(sim_ctx *c, const char *path, line_t *ls, size_t n, size
             free(act);
             free(exp);
         }
-        if (failed) { sim_buf_free(&row); copy_line(out, L); continue; }
+        if (failed) { st->call_failures++; sim_buf_free(&row); copy_line(out, L); continue; }
         b_total++;
+        if (o->on_row_end) {
+            const sim_func *cur_fn = sim_ctx_func(c);
+            sim_ref **orefs = nout > 0 ? sim_xmalloc((size_t)nout * sizeof *orefs) : NULL;
+            for (k = 0; k < nout; k++) orefs[k] = cols[nin + k].ref;
+            o->on_row_end(o->on_row_ctx, c, cur_fn ? cur_fn->name : "", (int)b_total, orefs, nout);
+            free(orefs);
+        }
         if (judged_ng) { b_ng++; sim_buf_adds(&row, ",NG"); }
         else if (judged_ok) { b_ok++; sim_buf_adds(&row, ",OK"); }
         else { b_nc++; sim_buf_adds(&row, ",NO Check"); }
@@ -740,6 +748,12 @@ int sim_csv_run_file(sim_ctx *c, const char *path, const sim_csv_opts *o, sim_cs
     for (i = 0; i < n;) {
         if (is_mod(&ls[i])) i = run_block(c, path, ls, n, i, &out, o, st, &ng_shown);
         else copy_line(&out, &ls[i++]);
+    }
+    if (o->no_write) {
+        free_lines(ls, n);
+        free(data);
+        sim_buf_free(&out);
+        return 0;
     }
     if (sim_mkdir_p(o->outdir)) {
         fprintf(stderr, "エラー: 出力フォルダ %s を作れません\n", o->outdir);

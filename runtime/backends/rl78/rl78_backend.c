@@ -21,6 +21,7 @@
 #include "rl78.h"
 #include "rl78_abi.h"
 #include "sim_cfg.h"
+#include "sim_platform.h"
 #include "sim_util.h"
 
 #include <ctype.h>
@@ -39,6 +40,40 @@ typedef struct {
     const sim_type *ret;
     int patched;            /* ブレークポイントが足りず、元の関数の先頭を BR !!stub に書き換えた */
 } stub_t;
+
+#define MAX_WRITE_WATCHES 32
+#define WRITE_EVENT_CAP 256
+#define WW_STACK_CAP 32
+#define WW_PATH_CAP 256
+
+typedef struct {
+    char *name;
+    uint64_t addr;
+    uint32_t size;
+} rl78_ww_t;
+
+typedef struct {
+    uint32_t caller_sp;
+    uint32_t caller_pc;
+    int32_t caller_lid;
+    const char *func;
+} rl78_shadow_frame_t;
+
+typedef struct {
+    char *owned_name;
+    sim_call_frame frames[WW_STACK_CAP];
+    size_t nframes;
+    int32_t path_lids[WW_PATH_CAP];
+    size_t npath;
+    int32_t *cycle_lids;
+    size_t ncycle;
+} rl78_wev_detail_t;
+
+typedef struct {
+    int file_id;
+    uint32_t line;
+    const char *func;
+} rl78_src_line_t;
 
 typedef struct {
     rl78_elf elf;
@@ -86,6 +121,49 @@ typedef struct {
     rl78_snapshot *vsnap;       /* 照合: 呼び出しの直前の状態 */
     uint8_t *vmem, *vmem2;      /* 照合: 変換したコードで実行した後のメモリ、解釈実行の後のメモリ */
     uint64_t verified;          /* 照合した呼び出しの数 */
+
+    /* ソース行・リアルタイムトレース */
+    sim_src_file *src_files;
+    char **src_paths;
+    size_t nsrc_files;
+    rl78_src_line_t *src_lines;
+    size_t nsrc_lines;
+    int32_t *pc_to_line;        /* 0x100000 要素。-1 は未登録 */
+    uint32_t *line_hits;        /* 直近周期の通過回数 */
+    uint32_t *line_total_hits;  /* 累積通過回数 */
+    uint32_t *line_last_cycle;  /* 最後に通過した周期番号 */
+    int trace_enabled;
+    int trace_keep_on_reset;
+    char *trace_func_filter;
+    sim_trace_event *trace_ring;
+    size_t trace_cap, trace_head, trace_count;
+    uint64_t trace_seq;
+    uint32_t trace_cycle;
+    int32_t trace_last_lid;
+
+    /* 行ブレークポイント・ステップ実行 */
+    uint8_t *line_bp;           /* nsrc_lines 要素。1 = ブレーク設定済み */
+    size_t nline_bps;
+    sim_dbg_pause_cb dbg_cb;
+    void *dbg_ctx;
+    volatile int dbg_mode;      /* SIM_DBG_* */
+    uint32_t dbg_step_sp;
+    int32_t dbg_step_lid;
+    int32_t dbg_last_lid;
+
+    /* 変数書き換え元の逆引き（データ・ウォッチポイント） */
+    rl78_ww_t wwatches[MAX_WRITE_WATCHES];
+    int nwwatches;
+    sim_write_event *wevents;
+    rl78_wev_detail_t *wdetails;
+    size_t wev_head, wev_count;
+    uint64_t wev_seq;
+    rl78_shadow_frame_t ww_stack[WW_STACK_CAP];
+    size_t ww_depth;
+    int32_t ww_path[WW_PATH_CAP];
+    size_t ww_path_head, ww_path_count;
+    int32_t ww_path_last_lid;
+    uint8_t *ww_cycle_seen;
 } be_t;
 
 /* ================================================================ 設定の値 */
@@ -462,6 +540,112 @@ static void append_fault_context(be_t *z, const rl78_fault *f, char *err, size_t
     sim_buf_free(&b);
 }
 
+static void record_src_line(be_t *z, uint32_t pc)
+{
+    int32_t lid;
+    const rl78_src_line_t *sl;
+    if (pc >= 0x100000u || !z->pc_to_line) return;
+    lid = z->pc_to_line[pc];
+    if (lid < 0 || lid == z->trace_last_lid) return;
+    z->trace_last_lid = lid;
+    z->line_hits[lid]++;
+    z->line_total_hits[lid]++;
+    z->line_last_cycle[lid] = z->trace_cycle;
+    sl = &z->src_lines[lid];
+    if (z->trace_func_filter && z->trace_func_filter[0] &&
+        !sim_strcasestr_found(sl->func ? sl->func : "", z->trace_func_filter))
+        return;
+    if (z->trace_ring && z->trace_cap > 0) {
+        size_t pos;
+        if (z->trace_count < z->trace_cap) {
+            pos = (z->trace_head + z->trace_count) % z->trace_cap;
+            z->trace_count++;
+        } else {
+            pos = z->trace_head;
+            z->trace_head = (z->trace_head + 1) % z->trace_cap;
+        }
+        z->trace_ring[pos].seq = ++z->trace_seq;
+        z->trace_ring[pos].cycle = z->trace_cycle;
+        z->trace_ring[pos].file_id = sl->file_id;
+        z->trace_ring[pos].line = sl->line;
+        z->trace_ring[pos].func = sl->func ? sl->func : "";
+    }
+}
+
+static int32_t find_line_at_or_before(const be_t *z, uint32_t pc);
+
+static int check_line_debug(be_t *z, uint32_t pc, char *err, size_t errlen)
+{
+    int32_t lid;
+    uint32_t sp;
+    int hit = 0;
+    const char *reason = NULL;
+    if (!z->dbg_cb || !z->pc_to_line || pc >= 0x100000u) return 0;
+    lid = z->pc_to_line[pc];
+    if (lid < 0 && z->dbg_mode == SIM_DBG_PAUSE) lid = find_line_at_or_before(z, pc);
+    if (lid < 0 || (lid == z->dbg_last_lid && z->dbg_mode != SIM_DBG_PAUSE)) return 0;
+    z->dbg_last_lid = lid;
+    sp = rl78_get_reg(z->cpu, RL78_REG_SP);
+    if (z->line_bp && z->line_bp[lid]) {
+        hit = 1;
+        reason = "breakpoint";
+    } else if (z->dbg_mode == SIM_DBG_PAUSE) {
+        hit = 1;
+        reason = "pause";
+    } else if (z->dbg_mode == SIM_DBG_STEP_INTO) {
+        if (lid != z->dbg_step_lid) { hit = 1; reason = "step"; }
+    } else if (z->dbg_mode == SIM_DBG_STEP_OVER) {
+        if (lid != z->dbg_step_lid && sp >= z->dbg_step_sp) { hit = 1; reason = "step"; }
+    } else if (z->dbg_mode == SIM_DBG_STEP_OUT) {
+        if (sp > z->dbg_step_sp) { hit = 1; reason = "step"; }
+    }
+    if (!hit) return 0;
+    {
+        const rl78_src_line_t *sl = &z->src_lines[lid];
+        sim_dbg_state st;
+        int act;
+        st.paused = 1;
+        st.file_id = sl->file_id;
+        st.line = sl->line;
+        st.func = sl->func ? sl->func : "";
+        st.reason = reason;
+        act = z->dbg_cb(z->dbg_ctx, &st);
+        if (act == SIM_DBG_ABORT) {
+            z->dbg_mode = SIM_DBG_RUN;
+            snprintf(err, errlen, "デバッグ実行が中断されました");
+            return -1;
+        }
+        z->dbg_mode = act;
+        z->dbg_step_sp = sp;
+        z->dbg_step_lid = lid;
+    }
+    return 0;
+}
+
+static int32_t find_line_at_or_before(const be_t *z, uint32_t pc);
+
+static void ww_record_line(be_t *z, uint32_t pc)
+{
+    int32_t lid;
+    if (!z->pc_to_line || pc >= 0x100000u) return;
+    lid = z->pc_to_line[pc];
+    if (lid < 0) return;
+    if (z->ww_cycle_seen && (size_t)lid < z->nsrc_lines) z->ww_cycle_seen[lid] = 1;
+    if (lid == z->ww_path_last_lid) return;
+    z->ww_path_last_lid = lid;
+    {
+        size_t pos;
+        if (z->ww_path_count < WW_PATH_CAP) {
+            pos = (z->ww_path_head + z->ww_path_count) % WW_PATH_CAP;
+            z->ww_path_count++;
+        } else {
+            pos = z->ww_path_head;
+            z->ww_path_head = (z->ww_path_head + 1) % WW_PATH_CAP;
+        }
+        z->ww_path[pos] = lid;
+    }
+}
+
 static int run_to(be_t *z, uint32_t stop_at, uint64_t limit, const char *what, char *err, size_t errlen)
 {
     uint64_t remaining = limit;
@@ -469,7 +653,11 @@ static int run_to(be_t *z, uint32_t stop_at, uint64_t limit, const char *what, c
         uint64_t i0 = rl78_insn_count(z->cpu), c0 = rl78_clock_count(z->cpu), di;
         rl78_stop_reason r;
         uint32_t entry = rl78_get_reg(z->cpu, RL78_REG_PC);
+        uint32_t sp_before = z->nwwatches > 0 ? rl78_get_reg(z->cpu, RL78_REG_SP) : 0;
         const stub_t *entry_stub;
+        int has_line_dbg = (z->dbg_cb != NULL) && (z->nline_bps > 0 || z->dbg_mode != SIM_DBG_RUN);
+        int has_ww = z->nwwatches > 0;
+        int step1 = z->trace != NULL || has_ww || ((z->trace_enabled || has_line_dbg) && z->pc_to_line != NULL);
         if (entry == stop_at) return 0;
         if (!remaining) {
             char wh[300];
@@ -477,7 +665,13 @@ static int run_to(be_t *z, uint32_t stop_at, uint64_t limit, const char *what, c
             snprintf(err, errlen, "%s: 命令数の上限 %llu を超えました（%s）", what, (unsigned long long)limit, wh);
             return -1;
         }
+        if (has_ww) {
+            while (z->ww_depth > 1 && sp_before >= z->ww_stack[z->ww_depth - 1].caller_sp) z->ww_depth--;
+            ww_record_line(z, entry);
+        }
         if (z->trace) trace_before(z, entry);
+        if (z->trace_enabled && z->pc_to_line) record_src_line(z, entry);
+        if (has_line_dbg && z->pc_to_line && check_line_debug(z, entry, err, errlen)) return -1;
         entry_stub = stub_at(z, entry);
         if (entry_stub) {
             if (redirect(z, entry_stub, err, errlen)) return -1;
@@ -485,7 +679,7 @@ static int run_to(be_t *z, uint32_t stop_at, uint64_t limit, const char *what, c
             remaining--;
             continue;
         }
-        r = rl78_run(z->cpu, z->trace ? 1 : remaining);
+        r = rl78_run(z->cpu, step1 ? 1 : remaining);
         uint32_t pc;
         char wh[300];
         di = rl78_insn_count(z->cpu) - i0;
@@ -494,6 +688,17 @@ static int run_to(be_t *z, uint32_t stop_at, uint64_t limit, const char *what, c
         z->tot_clocks += rl78_clock_count(z->cpu) - c0;
         remaining = di >= remaining ? 0 : remaining - di;
         pc = rl78_get_reg(z->cpu, RL78_REG_PC);
+        if (has_ww && di > 0) {
+            uint32_t sp_after = rl78_get_reg(z->cpu, RL78_REG_SP);
+            if (sp_before >= 4 && sp_after == sp_before - 4 && (pc < entry || pc > entry + 5) &&
+                z->ww_depth < WW_STACK_CAP) {
+                rl78_shadow_frame_t *fr = &z->ww_stack[z->ww_depth++];
+                fr->caller_sp = sp_before;
+                fr->caller_pc = entry;
+                fr->caller_lid = find_line_at_or_before(z, entry);
+                fr->func = func_name_at(z, pc);
+            }
+        }
         switch (r) {
         case RL78_STOP_BREAKPOINT: {
             const stub_t *s;
@@ -505,7 +710,7 @@ static int run_to(be_t *z, uint32_t stop_at, uint64_t limit, const char *what, c
             return -1;
         }
         case RL78_STOP_LIMIT:
-            if (z->trace && remaining) continue;
+            if (step1 && remaining) continue;
             if (pc == stop_at) return 0;
             where(z, pc, wh, sizeof wh);
             snprintf(err, errlen, "%s: 命令数の上限 %llu を超えました。無限ループか暴走の可能性があります（%s）。"
@@ -532,6 +737,11 @@ static int run_to(be_t *z, uint32_t stop_at, uint64_t limit, const char *what, c
             where(z, pc, wh, sizeof wh);
             snprintf(err, errlen, "%s: %s 命令で止まりました（%s）。sim.cfg の %s = ignore で読み飛ばせます", what,
                      r == RL78_STOP_HALT ? "HALT" : "STOP", wh, r == RL78_STOP_HALT ? "halt" : "stop");
+            return -1;
+        case RL78_STOP_REQUEST:
+            if (z->dbg_cb && z->dbg_mode == SIM_DBG_PAUSE) continue;
+            where(z, pc, wh, sizeof wh);
+            snprintf(err, errlen, "%s: 実行が止まりました（%s、%s）", what, rl78_stop_reason_name(r), wh);
             return -1;
         default:
             where(z, pc, wh, sizeof wh);
@@ -622,6 +832,17 @@ static int b_call(sim_backend *b, const sim_func *f, const int64_t *args, int na
     if (z->ca78k0r && rl78_ca78k0r_check(f, err, errlen)) return -1;
     memset(&g, 0, sizeof g);
     z->ncalls++;
+    z->trace_last_lid = -1;
+    z->dbg_last_lid = -1;
+    z->ww_depth = 1;
+    z->ww_stack[0].caller_sp = 0xFFFFFFFFu;
+    z->ww_stack[0].caller_pc = (uint32_t)f->addr;
+    z->ww_stack[0].caller_lid = find_line_at_or_before(z, (uint32_t)f->addr);
+    z->ww_stack[0].func = f->name;
+    z->ww_path_head = 0;
+    z->ww_path_count = 0;
+    z->ww_path_last_lid = -1;
+    if (z->ww_cycle_seen && z->nsrc_lines) memset(z->ww_cycle_seen, 0, z->nsrc_lines);
     /* レジスタを決まった値から始める（呼び出し後のレジスタは CC-RL では保証されない） */
     rl78_set_reg(z->cpu, RL78_REG_AX, 0);
     rl78_set_reg(z->cpu, RL78_REG_BC, 0);
@@ -773,6 +994,385 @@ static int b_alloc(sim_backend *b, size_t size, uint64_t *addr, char *err, size_
     return 0;
 }
 
+static void b_trace_clear(sim_backend *b)
+{
+    be_t *z = b->impl;
+    if (z->line_hits && z->nsrc_lines) memset(z->line_hits, 0, z->nsrc_lines * sizeof *z->line_hits);
+    if (z->line_total_hits && z->nsrc_lines) memset(z->line_total_hits, 0, z->nsrc_lines * sizeof *z->line_total_hits);
+    if (z->line_last_cycle && z->nsrc_lines) memset(z->line_last_cycle, 0, z->nsrc_lines * sizeof *z->line_last_cycle);
+    z->trace_head = 0;
+    z->trace_count = 0;
+    z->trace_cycle = 0;
+    z->trace_last_lid = -1;
+}
+
+static size_t b_src_file_count(sim_backend *b) { return ((be_t *)b->impl)->nsrc_files; }
+
+static const sim_src_file *b_src_file_at(sim_backend *b, size_t i)
+{
+    be_t *z = b->impl;
+    return i < z->nsrc_files ? &z->src_files[i] : NULL;
+}
+
+static int b_trace_configure(sim_backend *b, const sim_trace_cfg *cfg)
+{
+    be_t *z = b->impl;
+    size_t want_cap;
+    if (!cfg) return -1;
+    z->trace_enabled = cfg->enabled ? 1 : 0;
+    z->trace_keep_on_reset = cfg->keep_on_reset ? 1 : 0;
+    free(z->trace_func_filter);
+    z->trace_func_filter = (cfg->func_filter && cfg->func_filter[0]) ? sim_xstrdup(cfg->func_filter) : NULL;
+    want_cap = cfg->max_events ? cfg->max_events : 2000;
+    if (want_cap > 100000) want_cap = 100000;
+    if (z->trace_enabled && (!z->trace_ring || z->trace_cap != want_cap)) {
+        free(z->trace_ring);
+        z->trace_ring = sim_xcalloc(want_cap, sizeof *z->trace_ring);
+        z->trace_cap = want_cap;
+        z->trace_head = 0;
+        z->trace_count = 0;
+    }
+    return 0;
+}
+
+static void b_trace_begin_cycle(sim_backend *b, uint32_t cycle)
+{
+    be_t *z = b->impl;
+    z->trace_cycle = cycle;
+    z->trace_last_lid = -1;
+    if (z->line_hits && z->nsrc_lines) memset(z->line_hits, 0, z->nsrc_lines * sizeof *z->line_hits);
+}
+
+static size_t b_trace_read_hits(sim_backend *b, sim_trace_hit *out, size_t cap, int only_last_cycle)
+{
+    be_t *z = b->impl;
+    size_t i, n = 0;
+    for (i = 0; i < z->nsrc_lines; i++) {
+        uint32_t cnt = only_last_cycle > 0 ? z->line_hits[i] : z->line_total_hits[i];
+        if (only_last_cycle >= 0 && !cnt) continue;
+        if (out && n < cap) {
+            out[n].file_id = z->src_lines[i].file_id;
+            out[n].line = z->src_lines[i].line;
+            out[n].hits = z->line_hits[i];
+            out[n].total_hits = z->line_total_hits[i];
+            out[n].last_cycle = z->line_last_cycle[i];
+            out[n].func = z->src_lines[i].func ? z->src_lines[i].func : "";
+        }
+        n++;
+    }
+    return n;
+}
+
+static size_t b_trace_read_events(sim_backend *b, uint64_t after_seq, sim_trace_event *out, size_t cap)
+{
+    be_t *z = b->impl;
+    size_t i, n = 0;
+    if (!z->trace_ring || !z->trace_count) return 0;
+    for (i = 0; i < z->trace_count; i++) {
+        const sim_trace_event *ev = &z->trace_ring[(z->trace_head + i) % z->trace_cap];
+        if (ev->seq <= after_seq) continue;
+        if (out && n < cap) out[n] = *ev;
+        n++;
+    }
+    return n;
+}
+
+static int b_bp_set(sim_backend *b, int file_id, uint32_t line)
+{
+    be_t *z = b->impl;
+    size_t i;
+    if (!z->line_bp || !z->nsrc_lines) return -1;
+    for (i = 0; i < z->nsrc_lines; i++) {
+        if (z->src_lines[i].file_id == file_id && z->src_lines[i].line == line) {
+            if (!z->line_bp[i]) {
+                z->line_bp[i] = 1;
+                z->nline_bps++;
+            }
+            return 0;
+        }
+    }
+    return -1;
+}
+
+static int b_bp_remove(sim_backend *b, int file_id, uint32_t line)
+{
+    be_t *z = b->impl;
+    size_t i;
+    if (!z->line_bp || !z->nsrc_lines) return -1;
+    for (i = 0; i < z->nsrc_lines; i++) {
+        if (z->src_lines[i].file_id == file_id && z->src_lines[i].line == line) {
+            if (z->line_bp[i]) {
+                z->line_bp[i] = 0;
+                if (z->nline_bps) z->nline_bps--;
+            }
+            return 0;
+        }
+    }
+    return -1;
+}
+
+static size_t b_bp_list(sim_backend *b, sim_bp_loc *out, size_t cap)
+{
+    be_t *z = b->impl;
+    size_t i, n = 0;
+    if (!z->line_bp) return 0;
+    for (i = 0; i < z->nsrc_lines; i++) {
+        if (!z->line_bp[i]) continue;
+        if (out && n < cap) {
+            out[n].file_id = z->src_lines[i].file_id;
+            out[n].line = z->src_lines[i].line;
+        }
+        n++;
+    }
+    return n;
+}
+
+static void b_dbg_set_pause_cb(sim_backend *b, sim_dbg_pause_cb cb, void *ctx)
+{
+    be_t *z = b->impl;
+    z->dbg_cb = cb;
+    z->dbg_ctx = ctx;
+}
+
+static void b_dbg_request_pause(sim_backend *b)
+{
+    be_t *z = b->impl;
+    z->dbg_mode = SIM_DBG_PAUSE;
+    if (z->cpu) rl78_request_stop(z->cpu);
+}
+
+static uint64_t peek_u64_le(rl78_cpu *cpu, uint32_t addr, uint32_t size)
+{
+    uint64_t v = 0;
+    uint32_t n = size > 8 ? 8 : size, i;
+    for (i = n; i > 0; i--) v = (v << 8) | rl78_bus_read8(cpu, addr + (i - 1));
+    return v;
+}
+
+static int32_t find_line_at_or_before(const be_t *z, uint32_t pc)
+{
+    uint32_t back;
+    if (!z->pc_to_line || pc >= 0x100000u) return -1;
+    for (back = 0; back < 64 && pc >= back; back++) {
+        int32_t lid = z->pc_to_line[pc - back];
+        if (lid >= 0) return lid;
+    }
+    return -1;
+}
+
+static void on_watch_write(void *ctx, rl78_cpu *cpu, uint32_t addr, uint32_t val, int size)
+{
+    be_t *z = ctx;
+    uint64_t old_vals[MAX_WRITE_WATCHES];
+    int hit_idx[MAX_WRITE_WATCHES];
+    int nhit = 0, i;
+    uint32_t wend = addr + (uint32_t)(size > 0 ? size : 1);
+    for (i = 0; i < z->nwwatches; i++) {
+        const rl78_ww_t *w = &z->wwatches[i];
+        if (addr < w->addr + w->size && wend > w->addr) {
+            old_vals[nhit] = peek_u64_le(cpu, (uint32_t)w->addr, w->size);
+            hit_idx[nhit++] = i;
+        }
+    }
+    rl78_bus_write(cpu, addr, val, size == 2 ? 2 : 1);
+    if (!nhit || !z->wevents) return;
+    {
+        uint32_t pc = rl78_get_reg(cpu, RL78_REG_PC);
+        int32_t lid = find_line_at_or_before(z, pc);
+        int fid = lid >= 0 ? z->src_lines[lid].file_id : -1;
+        uint32_t ln = lid >= 0 ? z->src_lines[lid].line : 0;
+        const char *fn = (lid >= 0 && z->src_lines[lid].func && z->src_lines[lid].func[0])
+                             ? z->src_lines[lid].func : func_name_at(z, pc);
+        for (i = 0; i < nhit; i++) {
+            const rl78_ww_t *w = &z->wwatches[hit_idx[i]];
+            uint64_t new_val = peek_u64_le(cpu, (uint32_t)w->addr, w->size);
+            size_t pos;
+            if (z->wev_count < WRITE_EVENT_CAP) {
+                pos = (z->wev_head + z->wev_count) % WRITE_EVENT_CAP;
+                z->wev_count++;
+            } else {
+                pos = z->wev_head;
+                z->wev_head = (z->wev_head + 1) % WRITE_EVENT_CAP;
+            }
+            z->wevents[pos].seq = ++z->wev_seq;
+            z->wevents[pos].cycle = z->trace_cycle ? z->trace_cycle : (uint32_t)z->ncalls;
+            z->wevents[pos].var_name = w->name;
+            z->wevents[pos].addr = w->addr;
+            z->wevents[pos].size = w->size;
+            z->wevents[pos].old_val = old_vals[i];
+            z->wevents[pos].new_val = new_val;
+            z->wevents[pos].pc = pc;
+            z->wevents[pos].file_id = fid;
+            z->wevents[pos].line = ln;
+            z->wevents[pos].func = fn ? fn : "";
+            if (z->wdetails) {
+                rl78_wev_detail_t *dt = &z->wdetails[pos];
+                size_t k, nf = 0, nc = 0;
+                free(dt->owned_name);
+                dt->owned_name = sim_xstrdup(w->name ? w->name : "");
+                z->wevents[pos].var_name = dt->owned_name;
+                free(dt->cycle_lids);
+                dt->cycle_lids = NULL;
+                /* コールスタック: [0]=書き換え地点, [1..]=呼び出し元を浅い方へ */
+                dt->frames[nf].file_id = fid;
+                dt->frames[nf].line = ln;
+                dt->frames[nf].pc = pc;
+                dt->frames[nf].func = fn ? fn : "";
+                nf++;
+                for (k = z->ww_depth; k > 1 && nf < WW_STACK_CAP; k--) {
+                    const rl78_shadow_frame_t *fr = &z->ww_stack[k - 1];
+                    const rl78_shadow_frame_t *parent = &z->ww_stack[k - 2];
+                    int32_t clid = fr->caller_lid;
+                    dt->frames[nf].file_id = (clid >= 0 && (size_t)clid < z->nsrc_lines) ? z->src_lines[clid].file_id : -1;
+                    dt->frames[nf].line = (clid >= 0 && (size_t)clid < z->nsrc_lines) ? z->src_lines[clid].line : 0;
+                    dt->frames[nf].pc = fr->caller_pc;
+                    dt->frames[nf].func = (clid >= 0 && (size_t)clid < z->nsrc_lines && z->src_lines[clid].func && z->src_lines[clid].func[0])
+                                              ? z->src_lines[clid].func : (parent->func ? parent->func : "");
+                    nf++;
+                }
+                dt->nframes = nf;
+                /* 直前 256 行の時系列パス */
+                dt->npath = z->ww_path_count;
+                for (k = 0; k < z->ww_path_count; k++)
+                    dt->path_lids[k] = z->ww_path[(z->ww_path_head + k) % WW_PATH_CAP];
+                /* この周期の開始〜書き換え瞬間までの全ユニーク通過行 */
+                if (z->ww_cycle_seen) {
+                    for (k = 0; k < z->nsrc_lines; k++) if (z->ww_cycle_seen[k]) nc++;
+                    if (nc > 0) {
+                        dt->cycle_lids = sim_xmalloc(nc * sizeof *dt->cycle_lids);
+                        nc = 0;
+                        for (k = 0; k < z->nsrc_lines; k++) if (z->ww_cycle_seen[k]) dt->cycle_lids[nc++] = (int32_t)k;
+                    }
+                }
+                dt->ncycle = nc;
+            }
+        }
+    }
+}
+
+static void rebuild_watch_hooks(be_t *z)
+{
+    int i;
+    rl78_clear_hooks(z->cpu);
+    for (i = 0; i < z->nwwatches; i++) {
+        uint32_t s = (uint32_t)z->wwatches[i].addr;
+        uint32_t e = s + z->wwatches[i].size;
+        if (e > 0x100000u) e = 0x100000u;
+        rl78_add_hook(z->cpu, s, e, NULL, on_watch_write, z);
+    }
+}
+
+static int b_write_watch_add(sim_backend *b, const char *name, uint64_t addr, uint32_t size)
+{
+    be_t *z = b->impl;
+    int i;
+    if (!name || !size || addr >= 0x100000u || addr + size > 0x100000u) return -1;
+    for (i = 0; i < z->nwwatches; i++) {
+        if (z->wwatches[i].addr == addr && z->wwatches[i].size == size) return 0;
+    }
+    if (z->nwwatches >= MAX_WRITE_WATCHES) return -1;
+    if (!z->wevents) z->wevents = sim_xcalloc(WRITE_EVENT_CAP, sizeof *z->wevents);
+    if (!z->wdetails) z->wdetails = sim_xcalloc(WRITE_EVENT_CAP, sizeof *z->wdetails);
+    if (!z->ww_cycle_seen && z->nsrc_lines) z->ww_cycle_seen = sim_xcalloc(z->nsrc_lines, 1);
+    z->wwatches[z->nwwatches].name = sim_xstrdup(name);
+    z->wwatches[z->nwwatches].addr = addr;
+    z->wwatches[z->nwwatches].size = size;
+    z->nwwatches++;
+    rebuild_watch_hooks(z);
+    return 0;
+}
+
+static int b_write_watch_remove(sim_backend *b, uint64_t addr, uint32_t size)
+{
+    be_t *z = b->impl;
+    int i;
+    for (i = 0; i < z->nwwatches; i++) {
+        if (z->wwatches[i].addr == addr && z->wwatches[i].size == size) {
+            free(z->wwatches[i].name);
+            for (; i + 1 < z->nwwatches; i++) z->wwatches[i] = z->wwatches[i + 1];
+            z->nwwatches--;
+            rebuild_watch_hooks(z);
+            return 0;
+        }
+    }
+    return -1;
+}
+
+static size_t b_write_watch_read(sim_backend *b, uint64_t after_seq, sim_write_event *out, size_t cap)
+{
+    be_t *z = b->impl;
+    size_t i, n = 0;
+    if (!z->wevents || !z->wev_count) return 0;
+    for (i = 0; i < z->wev_count; i++) {
+        const sim_write_event *ev = &z->wevents[(z->wev_head + i) % WRITE_EVENT_CAP];
+        if (ev->seq <= after_seq) continue;
+        if (out && n < cap) out[n] = *ev;
+        n++;
+    }
+    return n;
+}
+
+static int b_write_watch_detail(sim_backend *b, uint64_t seq,
+                                sim_call_frame *frames, size_t fcap, size_t *nf,
+                                sim_path_step *steps, size_t scap, size_t *ns,
+                                sim_path_step *cycle_lines, size_t ccap, size_t *nc)
+{
+    be_t *z = b->impl;
+    size_t i, k;
+    if (nf) *nf = 0;
+    if (ns) *ns = 0;
+    if (nc) *nc = 0;
+    if (!z->wevents || !z->wdetails || !z->wev_count) return -1;
+    for (i = 0; i < z->wev_count; i++) {
+        size_t pos = (z->wev_head + i) % WRITE_EVENT_CAP;
+        if (z->wevents[pos].seq != seq) continue;
+        {
+            const rl78_wev_detail_t *dt = &z->wdetails[pos];
+            if (nf) *nf = dt->nframes;
+            if (frames) {
+                for (k = 0; k < dt->nframes && k < fcap; k++) frames[k] = dt->frames[k];
+            }
+            if (ns) *ns = dt->npath;
+            if (steps) {
+                for (k = 0; k < dt->npath && k < scap; k++) {
+                    int32_t lid = dt->path_lids[k];
+                    steps[k].file_id = z->src_lines[lid].file_id;
+                    steps[k].line = z->src_lines[lid].line;
+                    steps[k].func = z->src_lines[lid].func ? z->src_lines[lid].func : "";
+                }
+            }
+            if (nc) *nc = dt->ncycle;
+            if (cycle_lines) {
+                for (k = 0; k < dt->ncycle && k < ccap; k++) {
+                    int32_t lid = dt->cycle_lids[k];
+                    cycle_lines[k].file_id = z->src_lines[lid].file_id;
+                    cycle_lines[k].line = z->src_lines[lid].line;
+                    cycle_lines[k].func = z->src_lines[lid].func ? z->src_lines[lid].func : "";
+                }
+            }
+            return 0;
+        }
+    }
+    return -1;
+}
+
+static void b_write_watch_clear(sim_backend *b)
+{
+    be_t *z = b->impl;
+    size_t i;
+    if (z->wdetails) {
+        for (i = 0; i < WRITE_EVENT_CAP; i++) {
+            free(z->wdetails[i].owned_name);
+            z->wdetails[i].owned_name = NULL;
+            free(z->wdetails[i].cycle_lids);
+            z->wdetails[i].cycle_lids = NULL;
+            z->wdetails[i].ncycle = 0;
+        }
+    }
+    z->wev_head = 0;
+    z->wev_count = 0;
+}
+
 static int b_reset(sim_backend *b, char *err, size_t errlen)
 {
     be_t *z = b->impl;
@@ -781,6 +1381,10 @@ static int b_reset(sim_backend *b, char *err, size_t errlen)
     rl78_snapshot_restore(z->cpu, z->snap);
     if (z->xl) rl78_xl_memory_restored(z->xl);
     z->heap_cur = z->heap_lo;
+    z->dbg_mode = SIM_DBG_RUN;
+    z->dbg_last_lid = -1;
+    if (!z->trace_keep_on_reset) b_trace_clear(b);
+    b_write_watch_clear(b);
     return 0;
 }
 
@@ -911,6 +1515,7 @@ static void b_print_info(sim_backend *b, FILE *out)
                 (s->flags & RL78_SHF_ALLOC) ? "A" : "", (s->flags & RL78_SHF_WRITE) ? "W" : "", (s->flags & RL78_SHF_EXEC) ? "X" : "");
     }
     if (z->is_lmf) rl78_lmf_print_summary(&z->w, out);
+    if (z->nsrc_lines) fprintf(out, "ソース行情報: %zu ファイル、%zu 行\n", z->nsrc_files, z->nsrc_lines);
     if (z->w.n) {
         fprintf(out, "警告: %d 件%s\n", z->w.n, z->w.verbose ? "" : "（--verbose で表示）");
     }
@@ -932,6 +1537,34 @@ static void be_free(be_t *z)
     sim_cfg_free(&z->cfg);
     free(z->abs_path);
     free(z->map_path);
+    if (z->src_paths) {
+        size_t i;
+        for (i = 0; i < z->nsrc_files; i++) free(z->src_paths[i]);
+        free(z->src_paths);
+    }
+    free(z->src_files);
+    free(z->src_lines);
+    free(z->pc_to_line);
+    free(z->line_hits);
+    free(z->line_total_hits);
+    free(z->line_last_cycle);
+    free(z->trace_func_filter);
+    free(z->trace_ring);
+    free(z->line_bp);
+    {
+        int i;
+        for (i = 0; i < z->nwwatches; i++) free(z->wwatches[i].name);
+    }
+    if (z->wdetails) {
+        size_t i;
+        for (i = 0; i < WRITE_EVENT_CAP; i++) {
+            free(z->wdetails[i].owned_name);
+            free(z->wdetails[i].cycle_lids);
+        }
+        free(z->wdetails);
+    }
+    free(z->ww_cycle_seen);
+    free(z->wevents);
     free(z);
 }
 
@@ -1193,14 +1826,170 @@ static void check_map(be_t *z)
     }
 }
 
+static char *find_src_in_dir(const char *dir, const char *want, int depth);
+
+typedef struct {
+    const char *dir;
+    const char *want;
+    char *found;
+    int depth;
+} src_walk_t;
+
+static void src_walk_cb(void *ctx, const char *name, int kind)
+{
+    src_walk_t *w = ctx;
+    char *sub;
+    if (w->found) return;
+    if (kind == 1) {
+        sub = sim_path_join(w->dir, name);
+        if (sim_path_suffix_match(sub, w->want)) w->found = sub;
+        else free(sub);
+    } else if (kind == 2 && w->depth < 6) {
+        if (!strcmp(name, ".git") || !strcmp(name, ".simxl") || !strcmp(name, ".simnative") ||
+            !strcmp(name, "node_modules") || !strcmp(name, "build"))
+            return;
+        sub = sim_path_join(w->dir, name);
+        w->found = find_src_in_dir(sub, w->want, w->depth + 1);
+        free(sub);
+    }
+}
+
+static char *find_src_in_dir(const char *dir, const char *want, int depth)
+{
+    src_walk_t w;
+    w.dir = dir;
+    w.want = want;
+    w.found = NULL;
+    w.depth = depth;
+    sim_dir_each(dir, src_walk_cb, &w);
+    return w.found;
+}
+
+static char *parent_dir_of(const char *path)
+{
+    const char *s1 = strrchr(path, '/'), *s2 = strrchr(path, '\\');
+    const char *s = s1 && s2 ? (s1 > s2 ? s1 : s2) : (s1 ? s1 : s2);
+    if (!s) return sim_xstrdup(".");
+    if (s == path) return sim_xstrdup("/");
+    return sim_xstrndup(path, (size_t)(s - path));
+}
+
+static char *resolve_src_path(be_t *z, const char *name, char **dirs, size_t ndirs)
+{
+    size_t i;
+    const char *bn = sim_basename(name);
+    if (sim_path_kind(name) == 1) return sim_xstrdup(name);
+    for (i = 0; i < ndirs; i++) {
+        char *p = sim_path_join(dirs[i], name);
+        if (sim_path_kind(p) == 1) return p;
+        free(p);
+        if (bn != name) {
+            p = sim_path_join(dirs[i], bn);
+            if (sim_path_kind(p) == 1) return p;
+            free(p);
+        }
+    }
+    for (i = 0; i < ndirs; i++) {
+        char *p = find_src_in_dir(dirs[i], name, 0);
+        if (p) return p;
+    }
+    (void)z;
+    return NULL;
+}
+
+static void build_source_trace(be_t *z)
+{
+    size_t i, j, ndirs = 0, capdirs = 0;
+    char **dirs = NULL;
+    const char *s;
+    if (!z->st.nsrc_files && !z->st.nlines) return;
+
+    /* 候補ディレクトリ: src_dir -> mtpj のフォルダ -> defines -> ロードモジュールのフォルダと親フォルダ */
+    for (i = 0; i < (size_t)z->cfg.n; i++) {
+        if (!strcmp(z->cfg.e[i].key, "src_dir") || !strcmp(z->cfg.e[i].key, "defines")) {
+            char *p = sim_cfg_path(&z->cfg, z->cfg.e[i].value);
+            if (!strcmp(z->cfg.e[i].key, "src_dir")) z->cfg.e[i].used = 1;
+            if (sim_path_kind(p) == 2) {
+                if (ndirs == capdirs) { capdirs = capdirs ? capdirs * 2 : 8; dirs = sim_xrealloc(dirs, capdirs * sizeof *dirs); }
+                dirs[ndirs++] = p;
+            } else free(p);
+        }
+    }
+    if ((s = sim_cfg_get(&z->cfg, "mtpj"))) {
+        char *mp = sim_cfg_path(&z->cfg, s);
+        char *md = parent_dir_of(mp);
+        free(mp);
+        if (sim_path_kind(md) == 2) {
+            if (ndirs == capdirs) { capdirs = capdirs ? capdirs * 2 : 8; dirs = sim_xrealloc(dirs, capdirs * sizeof *dirs); }
+            dirs[ndirs++] = md;
+        } else free(md);
+    }
+    if (z->abs_path) {
+        char *ad = parent_dir_of(z->abs_path);
+        char *pd = parent_dir_of(ad);
+        if (sim_path_kind(ad) == 2) {
+            if (ndirs == capdirs) { capdirs = capdirs ? capdirs * 2 : 8; dirs = sim_xrealloc(dirs, capdirs * sizeof *dirs); }
+            dirs[ndirs++] = ad;
+        } else free(ad);
+        if (sim_path_kind(pd) == 2) {
+            if (ndirs == capdirs) { capdirs = capdirs ? capdirs * 2 : 8; dirs = sim_xrealloc(dirs, capdirs * sizeof *dirs); }
+            dirs[ndirs++] = pd;
+        } else free(pd);
+    }
+
+    z->nsrc_files = z->st.nsrc_files;
+    if (z->nsrc_files) {
+        z->src_files = sim_xcalloc(z->nsrc_files, sizeof *z->src_files);
+        z->src_paths = sim_xcalloc(z->nsrc_files, sizeof *z->src_paths);
+        for (i = 0; i < z->nsrc_files; i++) {
+            z->src_paths[i] = resolve_src_path(z, z->st.src_files[i], dirs, ndirs);
+            z->src_files[i].id = (int)i;
+            z->src_files[i].name = z->st.src_files[i];
+            z->src_files[i].path = z->src_paths[i];
+        }
+    }
+    for (i = 0; i < ndirs; i++) free(dirs[i]);
+    free(dirs);
+
+    if (!z->st.nlines) return;
+    z->pc_to_line = sim_xmalloc(0x100000u * sizeof *z->pc_to_line);
+    for (i = 0; i < 0x100000u; i++) z->pc_to_line[i] = -1;
+    z->src_lines = sim_xcalloc(z->st.nlines, sizeof *z->src_lines);
+    z->nsrc_lines = 0;
+    for (i = 0; i < z->st.nlines; i++) {
+        const rl78_line_entry *le = &z->st.lines[i];
+        int32_t lid = -1;
+        for (j = 0; j < z->nsrc_lines; j++) {
+            if (z->src_lines[j].file_id == le->file_id && z->src_lines[j].line == le->line) {
+                lid = (int32_t)j;
+                break;
+            }
+        }
+        if (lid < 0) {
+            lid = (int32_t)z->nsrc_lines++;
+            z->src_lines[lid].file_id = le->file_id;
+            z->src_lines[lid].line = le->line;
+            z->src_lines[lid].func = le->func;
+        }
+        if (le->addr < 0x100000u && z->pc_to_line[le->addr] < 0)
+            z->pc_to_line[le->addr] = lid;
+    }
+    z->line_hits = sim_xcalloc(z->nsrc_lines ? z->nsrc_lines : 1, sizeof *z->line_hits);
+    z->line_total_hits = sim_xcalloc(z->nsrc_lines ? z->nsrc_lines : 1, sizeof *z->line_total_hits);
+    z->line_last_cycle = sim_xcalloc(z->nsrc_lines ? z->nsrc_lines : 1, sizeof *z->line_last_cycle);
+    z->line_bp = sim_xcalloc(z->nsrc_lines ? z->nsrc_lines : 1, sizeof *z->line_bp);
+    z->trace_last_lid = -1;
+    z->dbg_last_lid = -1;
+}
+
 static const char *const KNOWN_KEYS[] = {
-    "gui_variants", "gui_signals",
+    "gui_variants", "gui_signals", "src_dir", "char_unsigned",
     "var", "varfile", "defines", "defines_recursive", "defines_exclude", "defines_near_base", "defines_guess_bits", "ctype",
     "defines_cond", "defines_auto", "cdef", "cundef", "mtpj", "mtpj_mode", "defines_scope", "defines_include",
     "abs", "abi", "map", "core", "mdu", "mirror", "rom_size", "ram", "heap", "sentinel", "call_sp", "init_end", "func",
     "skip", "poke", "stub", "stub_auto", "cpu_hz", "max_insns", "startup_max_insns", "halt", "stop", "ram_fill", "bitfield_order",
     "exec", "xlate_cc", "xlate_dir", "xlate_jobs",
-    "native_cc", "native_dir", "native_jobs", "native_src", "native_include", "native_func", "native_opt", "native_near", "native_timeout_ms", "native_symbolizer", "native_layout", NULL
+    "native_cc", "native_dir", "native_jobs", "native_src", "native_include", "native_func", "native_opt", "native_near", "native_trace", "native_timeout_ms", "native_symbolizer", "native_layout", NULL
 };
 
 sim_backend *sim_backend_open(const sim_open_opts *o, char *err, size_t errlen)
@@ -1508,6 +2297,8 @@ sim_backend *sim_backend_open(const sim_open_opts *o, char *err, size_t errlen)
         }
     }
 
+    build_source_trace(z);
+
     b = sim_xcalloc(1, sizeof *b);
     b->csv_init = z->csv_init;
     b->name = "rl78";
@@ -1525,6 +2316,23 @@ sim_backend *sim_backend_open(const sim_open_opts *o, char *err, size_t errlen)
     b->alloc = b_alloc;
     b->reset = b_reset;
     b->set_csv_stubs = b_set_csv_stubs;
+    b->src_file_count = b_src_file_count;
+    b->src_file_at = b_src_file_at;
+    b->trace_configure = b_trace_configure;
+    b->trace_begin_cycle = b_trace_begin_cycle;
+    b->trace_read_hits = b_trace_read_hits;
+    b->trace_read_events = b_trace_read_events;
+    b->trace_clear = b_trace_clear;
+    b->bp_set = b_bp_set;
+    b->bp_remove = b_bp_remove;
+    b->bp_list = b_bp_list;
+    b->dbg_set_pause_cb = b_dbg_set_pause_cb;
+    b->dbg_request_pause = b_dbg_request_pause;
+    b->write_watch_add = b_write_watch_add;
+    b->write_watch_remove = b_write_watch_remove;
+    b->write_watch_read = b_write_watch_read;
+    b->write_watch_detail = b_write_watch_detail;
+    b->write_watch_clear = b_write_watch_clear;
     b->lookup_var = NULL;
     b->close = b_close;
     b->ptr_to_addr = b_ptr_to_addr;

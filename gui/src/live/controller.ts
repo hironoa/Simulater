@@ -13,6 +13,7 @@ import { ApiError, createApi, detectServer, type ControlRequest, type DroppedIte
 import { dropPending, physicalInputValue, inputValue, restoreHoldText, upsertPending, type InputValue } from "./inputValue";
 import { liveRecord, type LiveRecord } from "./liveRecord";
 import { useLiveStore, type LiveStoreState } from "./liveStore";
+import { useTraceStore } from "./traceStore";
 import { loadLayout, type InputItem, type InputWidget, type WatchItem } from "./persist";
 import { openStream, type EventSourceLike, type StreamHandlers } from "./stream";
 
@@ -522,6 +523,7 @@ export function createLiveController(deps: LiveControllerDeps = {}) {
     }
     closeStream = openStream(api.streamUrl(), {
       ...handlers,
+      trace: (msg) => useTraceStore.getState().onTraceSignal(api, msg),
       open: () => set({ connected: true }),
       lost: () => set({ connected: false }),
     }, deps.createEventSource);

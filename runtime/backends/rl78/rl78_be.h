@@ -106,11 +106,22 @@ typedef struct {
 } rl78_funcinfo;
 
 typedef struct {
+    uint32_t addr;          /* コードアドレス（0x00000〜0xFFFFF） */
+    int file_id;            /* rl78_symtab.src_files の添字 */
+    uint32_t line;          /* 1 始まりの絶対行番号 */
+    const char *func;       /* 所属関数名（不明なら ""） */
+} rl78_line_entry;
+
+typedef struct {
     rl78_arena ar;
     sim_var *vars;
     size_t nvars, capvars;
     rl78_funcinfo *funcs;
     size_t nfuncs, capfuncs;
+    const char **src_files;
+    size_t nsrc_files, capsrc_files;
+    rl78_line_entry *lines;
+    size_t nlines, caplines;
     /* DWARF の概要（sim info 用） */
     int ncu, cu_versions[6];  /* cu_versions[v] = バージョン v の CU の数 */
     const char *producer;
@@ -129,6 +140,8 @@ void rl78_symtab_init(rl78_symtab *t);
 void rl78_symtab_free(rl78_symtab *t);
 sim_var *rl78_symtab_add_var(rl78_symtab *t);
 rl78_funcinfo *rl78_symtab_add_func(rl78_symtab *t);
+int rl78_symtab_add_src_file(rl78_symtab *t, const char *name);
+void rl78_symtab_add_line(rl78_symtab *t, uint32_t addr, int file_id, uint32_t line, const char *func);
 
 /* セクションのバイト列を直接渡す。名前はシンボル表の領域に写す。 */
 typedef struct {

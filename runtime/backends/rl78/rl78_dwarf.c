@@ -1060,6 +1060,8 @@ void rl78_symtab_free(rl78_symtab *t)
 {
     free(t->vars);
     free(t->funcs);
+    free(t->src_files);
+    free(t->lines);
     ar_free(&t->ar);
     memset(t, 0, sizeof *t);
 }
@@ -1082,6 +1084,36 @@ rl78_funcinfo *rl78_symtab_add_func(rl78_symtab *t)
     }
     memset(&t->funcs[t->nfuncs], 0, sizeof t->funcs[0]);
     return &t->funcs[t->nfuncs++];
+}
+
+int rl78_symtab_add_src_file(rl78_symtab *t, const char *name)
+{
+    size_t i;
+    if (!name || !*name) return -1;
+    for (i = 0; i < t->nsrc_files; i++) {
+        if (!strcmp(t->src_files[i], name)) return (int)i;
+    }
+    if (t->nsrc_files == t->capsrc_files) {
+        t->capsrc_files = t->capsrc_files ? t->capsrc_files * 2 : 32;
+        t->src_files = sim_xrealloc(t->src_files, t->capsrc_files * sizeof *t->src_files);
+    }
+    t->src_files[t->nsrc_files] = ar_strdup(&t->ar, name);
+    return (int)(t->nsrc_files++);
+}
+
+void rl78_symtab_add_line(rl78_symtab *t, uint32_t addr, int file_id, uint32_t line, const char *func)
+{
+    rl78_line_entry *e;
+    if (file_id < 0 || line == 0 || addr >= 0x100000u) return;
+    if (t->nlines == t->caplines) {
+        t->caplines = t->caplines ? t->caplines * 2 : 512;
+        t->lines = sim_xrealloc(t->lines, t->caplines * sizeof *t->lines);
+    }
+    e = &t->lines[t->nlines++];
+    e->addr = addr;
+    e->file_id = file_id;
+    e->line = line;
+    e->func = func ? func : "";
 }
 
 void rl78_split_symname(rl78_symtab *t, const char *sym, const char **name, const char **func, int *is_static)

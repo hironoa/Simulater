@@ -10,11 +10,31 @@ typedef unsigned long long sim_size;
 /* 浮動小数を使うオブジェクトが参照する印（MSVC の決まり） */
 int _fltused = 0;
 
+/* 変数書き換え元の逆引き用（監視が 0 個の間は __sim_ww_active == 0 で即座に戻る） */
+volatile int __sim_ww_active = 0;
+void (*__sim_host_write_pre)(const void *dst, unsigned int size, unsigned int unit_tag, int local_id) = 0;
+void (*__sim_host_write_post)(const void *dst, unsigned int size, unsigned int unit_tag, int local_id) = 0;
+
+void __sim_trace_store_pre(const void *dst, unsigned int size, unsigned int unit_tag, int local_id)
+{
+    if (__sim_ww_active && __sim_host_write_pre)
+        __sim_host_write_pre(dst, size, unit_tag, local_id);
+}
+
+void __sim_trace_store_post(const void *dst, unsigned int size, unsigned int unit_tag, int local_id)
+{
+    if (__sim_ww_active && __sim_host_write_post)
+        __sim_host_write_post(dst, size, unit_tag, local_id);
+}
+
 void *memcpy(void *dst, const void *src, sim_size n)
 {
     unsigned char *d = dst;
     const unsigned char *s = src;
-    while (n--) *d++ = *s++;
+    sim_size k = n;
+    if (__sim_ww_active && __sim_host_write_pre) __sim_host_write_pre(dst, (unsigned int)n, 0, -1);
+    while (k--) *d++ = *s++;
+    if (__sim_ww_active && __sim_host_write_post) __sim_host_write_post(dst, (unsigned int)n, 0, -1);
     return dst;
 }
 
@@ -22,20 +42,26 @@ void *memmove(void *dst, const void *src, sim_size n)
 {
     unsigned char *d = dst;
     const unsigned char *s = src;
+    sim_size k = n;
+    if (__sim_ww_active && __sim_host_write_pre) __sim_host_write_pre(dst, (unsigned int)n, 0, -1);
     if (d < s) {
-        while (n--) *d++ = *s++;
+        while (k--) *d++ = *s++;
     } else {
-        d += n;
-        s += n;
-        while (n--) *--d = *--s;
+        d += k;
+        s += k;
+        while (k--) *--d = *--s;
     }
+    if (__sim_ww_active && __sim_host_write_post) __sim_host_write_post(dst, (unsigned int)n, 0, -1);
     return dst;
 }
 
 void *memset(void *dst, int c, sim_size n)
 {
     unsigned char *d = dst;
-    while (n--) *d++ = (unsigned char)c;
+    sim_size k = n;
+    if (__sim_ww_active && __sim_host_write_pre) __sim_host_write_pre(dst, (unsigned int)n, 0, -1);
+    while (k--) *d++ = (unsigned char)c;
+    if (__sim_ww_active && __sim_host_write_post) __sim_host_write_post(dst, (unsigned int)n, 0, -1);
     return dst;
 }
 
@@ -76,4 +102,30 @@ void sim_native_clear_range(unsigned long long first, unsigned long long end)
 void sim_native_clear_range_incl(unsigned long long first, unsigned long long last)
 {
     if (__sim_host_clear) __sim_host_clear(sim_near_addr(first), sim_near_addr(last), 1);
+}
+
+/* リアルタイムソースコードトレース・行ブレークポイント（native_trace.c が呼び出しを差し込む）。
+ * __sim_trace_active が 0 の間は 1 回のロードと分岐だけで即座に戻る。 */
+volatile int __sim_trace_active = 0;
+void (*__sim_host_trace_line)(unsigned int unit_tag, int local_id, int depth) = 0;
+void (*__sim_host_enter)(int depth) = 0;
+void (*__sim_host_leave)(int depth) = 0;
+static int __sim_trace_depth = 0;
+
+void __sim_trace_enter(void)
+{
+    __sim_trace_depth++;
+    if (__sim_ww_active && __sim_host_enter) __sim_host_enter(__sim_trace_depth);
+}
+
+void __sim_trace_leave(void)
+{
+    if (__sim_ww_active && __sim_host_leave) __sim_host_leave(__sim_trace_depth);
+    if (__sim_trace_depth > 0) __sim_trace_depth--;
+}
+
+void __sim_trace_line(unsigned int unit_tag, int local_id)
+{
+    if (__sim_trace_active && __sim_host_trace_line)
+        __sim_host_trace_line(unit_tag, local_id, __sim_trace_depth);
 }
