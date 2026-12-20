@@ -52,16 +52,23 @@ function baseFileName(path: string): string {
  * 表示中ソースファイルに一致する場合に { ident, func? } を返す。
  * 別ファイルの static 変数には一致させない。
  */
-function parseSignalScope(sig: string, currentFileName?: string): { ident: string; func?: string } | null {
+function parseSignalScope(sig: string, currentFilePath?: string): { ident: string; func?: string } | null {
   const slash = sig.lastIndexOf("/");
   let rest = sig;
   if (slash >= 0) {
     const filePart = sig.slice(0, slash);
     rest = sig.slice(slash + 1);
-    if (!currentFileName) return null;
-    const curNorm = currentFileName.replace(/\\/g, "/");
+    if (!currentFilePath) return null;
+    const curNorm = currentFilePath.replace(/\\/g, "/");
     const fileNorm = filePart.replace(/\\/g, "/");
-    if (!(curNorm === fileNorm || curNorm.endsWith("/" + fileNorm) || baseFileName(curNorm) === baseFileName(fileNorm))) {
+    const curHasDir = curNorm.includes("/");
+    const fileHasDir = fileNorm.includes("/");
+    const matched =
+      curNorm === fileNorm ||
+      curNorm.endsWith("/" + fileNorm) ||
+      fileNorm.endsWith("/" + curNorm) ||
+      (!(curHasDir && fileHasDir) && baseFileName(curNorm) === baseFileName(fileNorm));
+    if (!matched) {
       return null;
     }
   }
@@ -326,13 +333,14 @@ export function SourceTracePanel() {
 
   // 一時停止・ブレーク停止・ステップ変化時に /api/peek を取得
   // - 連続実行再開時は古い停止時 peek キャッシュを無効化し、最新の監視値 (liveValues) を隠さない
-  // - 停止中関数内の識別子 (func@name) を先頭に優先配置し、128 件超でもチャンク分割して照会
+  // - 停止中関数内の識別子 (file/func@name) を先頭に優先配置し、128 件超でもチャンク分割して照会
   useEffect(() => {
     if (!showValues || (simRunning && !debug.paused)) {
       useTraceStore.getState().clearPeek();
       return;
     }
     if (fileIdentifiers.length === 0) return;
+    const scopeFile = currentSource?.name ? baseFileName(currentSource.name) : undefined;
     const funcNames: string[] = [];
     if (pausedFuncRange && debug.func && currentSource && !currentSource.error) {
       const funcSeen = new Set<string>();
@@ -346,14 +354,12 @@ export function SourceTracePanel() {
           const id = m[0];
           if (C_KEYWORDS.has(id) || funcSeen.has(id) || isMemberAccess(code, m.index)) continue;
           funcSeen.add(id);
-          funcNames.push(`${debug.func}@${id}`);
+          funcNames.push(scopeFile ? `${scopeFile}/${debug.func}@${id}` : `${debug.func}@${id}`);
         }
       }
     }
     const names = [...funcNames, ...fileIdentifiers];
-    const scope = {
-      file: currentSource?.name ? baseFileName(currentSource.name) : undefined,
-    };
+    const scope = { file: scopeFile };
     void useTraceStore.getState().refreshPeek(live.api, names, scope);
   }, [showValues, fileIdentifiers, simRunning, simStep, debug.paused, debug.fileId, debug.line, debug.func, selectedFileId, pausedFuncRange, currentSource, live.api]);
 
@@ -367,7 +373,7 @@ export function SourceTracePanel() {
   const { varMap, scopedMaps } = useMemo(() => {
     const map = new Map<string, VarBadge>();
     const byFunc = new Map<string, { range: [number, number]; map: Map<string, VarBadge> }>();
-    const curFile = currentSource?.name;
+    const curFile = currentSource?.path || currentSource?.name;
     const curLines = currentSource && !currentSource.error ? currentSource.lines : null;
 
     const getFuncMap = (funcName: string): Map<string, VarBadge> | null => {
@@ -388,18 +394,16 @@ export function SourceTracePanel() {
       seriesToRaw.set(short, raw);
     }
 
-    // 1. 現在値 (/api/peek) — "func@name" 形式の関数内 static は該当関数の範囲専用マップへ入れる
+    // 1. 現在値 (/api/peek) — "file/func@name" / "func@name" 形式の関数内 static は該当関数の範囲専用マップへ入れる
     for (const [name, pv] of Object.entries(peekValues)) {
       const txt = formatNum(pv.value);
-      const atIdx = name.indexOf("@");
-      if (atIdx > 0) {
-        const fnPart = name.slice(0, atIdx);
-        const idPart = name.slice(atIdx + 1);
-        if (debug.paused && selectedFileId === debug.fileId && debug.func === fnPart && idPart) {
-          const fm = getFuncMap(fnPart);
+      if (name.includes("@")) {
+        const parsed = parseSignalScope(name, curFile);
+        if (parsed?.func && debug.paused && selectedFileId === debug.fileId && debug.func === parsed.func) {
+          const fm = getFuncMap(parsed.func);
           if (fm) {
-            fm.set(idPart, {
-              name: idPart,
+            fm.set(parsed.ident, {
+              name: parsed.ident,
               text: txt,
               detail: `${name} = ${txt}${pv.type ? ` (${pv.type})` : ""} [関数内 static]`,
               kind: "now",

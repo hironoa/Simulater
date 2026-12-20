@@ -6,6 +6,7 @@ export const EMPTY_DEBUG: DebugState = { paused: false, fileId: -1, line: 0, fun
 
 export interface LoadedSource {
   name: string;
+  path?: string;
   encoding?: string;
   lines: string[];
   error?: string;
@@ -122,7 +123,7 @@ export const useTraceStore = create<TraceStoreState>((set, get) => ({
     try {
       const res = await api.sourceContent(fileId);
       const lines = res.content.replace(/\r\n/g, "\n").replace(/\r/g, "\n").split("\n");
-      set((s) => ({ sources: { ...s.sources, [fileId]: { name: res.name, encoding: res.encoding, lines } } }));
+      set((s) => ({ sources: { ...s.sources, [fileId]: { name: res.name, path: res.path, encoding: res.encoding, lines } } }));
     } catch (e) {
       set((s) => ({
         sources: {

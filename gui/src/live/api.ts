@@ -207,6 +207,7 @@ export interface SourceFilesResult {
 export interface SourceContentResult {
   id: number;
   name: string;
+  path?: string;
   encoding?: string;
   content: string;
 }

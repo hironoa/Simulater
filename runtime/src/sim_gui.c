@@ -2265,8 +2265,8 @@ static void api_source(sim_sock s, req_t *r)
         return;
     }
     text = sim_read_file(path, &len);
-    free(path);
     if (!text) {
+        free(path);
         free(name);
         send_error(s, 404, "ソースファイルを読めません");
         return;
@@ -2279,6 +2279,8 @@ static void api_source(sim_sock s, req_t *r)
         sim_buf_init(&b);
         sim_buf_printf(&b, "{\"id\":%u,\"name\":", (unsigned)id);
         sim_buf_json_str(&b, name);
+        sim_buf_adds(&b, ",\"path\":");
+        sim_buf_json_str(&b, path);
         sim_buf_adds(&b, ",\"encoding\":");
         sim_buf_json_str(&b, enc);
         sim_buf_adds(&b, ",\"content\":");
@@ -2286,6 +2288,7 @@ static void api_source(sim_sock s, req_t *r)
         sim_buf_addc(&b, '}');
         free(ut);
     }
+    free(path);
     free(name);
     send_json(s, 200, &b);
     sim_buf_free(&b);
