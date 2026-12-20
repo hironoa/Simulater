@@ -117,19 +117,20 @@ static int __sim_trace_depth = 0;
 void __sim_trace_enter(void)
 {
     __sim_trace_depth++;
-    if ((__sim_ww_active || __sim_trace_active) && __sim_host_enter) __sim_host_enter(__sim_trace_depth);
+    /* トレース OFF 中に途中停止してもローカル変数フレームを参照できるよう、ホスト接続時は常時通知する */
+    if (__sim_host_enter) __sim_host_enter(__sim_trace_depth);
 }
 
 void __sim_trace_leave(void)
 {
-    if ((__sim_ww_active || __sim_trace_active) && __sim_host_leave) __sim_host_leave(__sim_trace_depth);
+    if (__sim_host_leave) __sim_host_leave(__sim_trace_depth);
     if (__sim_trace_depth > 0) __sim_trace_depth--;
 }
 
 void __sim_trace_local(const void *addr, unsigned int size, unsigned int flags, const char *name,
                        unsigned int min_line, unsigned int max_line)
 {
-    if (__sim_trace_active && __sim_host_local)
+    if (__sim_host_local)
         __sim_host_local(addr, size, flags, name, min_line, max_line, __sim_trace_depth);
 }
 
