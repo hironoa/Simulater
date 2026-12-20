@@ -170,10 +170,16 @@ export const useTraceStore = create<TraceStoreState>((set, get) => ({
     }
     pollBusy = true;
     try {
-      const afterSeq = resetSeq ? 0 : get().latestSeq;
-      const res = await api.traceState(afterSeq, false);
+      let afterSeq = resetSeq ? 0 : get().latestSeq;
+      let res = await api.traceState(afterSeq, false);
+      const collected = [...res.events];
+      for (let page = 0; page < 20 && res.events.length >= 500 && res.latestSeq > afterSeq; page++) {
+        afterSeq = res.latestSeq;
+        res = await api.traceState(afterSeq, false);
+        if (res.events.length > 0) collected.push(...res.events);
+      }
       set((s) => {
-        const merged = resetSeq ? res.events : [...s.events, ...res.events];
+        const merged = resetSeq ? collected : [...s.events, ...collected];
         const trimmed = merged.length > MAX_CLIENT_EVENTS ? merged.slice(merged.length - MAX_CLIENT_EVENTS) : merged;
         return {
           enabled: res.enabled,

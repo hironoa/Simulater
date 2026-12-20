@@ -610,7 +610,6 @@ static void push_diff_text(diff_var_snap_t **arr, size_t *cnt, size_t *cap,
 }
 
 #define DIFF_MAX_DEPTH 8
-#define DIFF_MAX_ARRAY_ELEMS 4096u
 
 static void collect_diff_type(sim_backend *b, const char *name, const char *file,
                               uint64_t addr, const sim_type *t, int is_const, int depth,
@@ -650,8 +649,8 @@ static void collect_diff_type(sim_backend *b, const char *name, const char *file
         return;
     }
     if (t->kind == SIM_T_ARRAY && t->target && t->target->size > 0 && t->count > 0) {
-        uint32_t i, lim = t->count < DIFF_MAX_ARRAY_ELEMS ? t->count : DIFF_MAX_ARRAY_ELEMS;
-        for (i = 0; i < lim; i++) {
+        uint32_t i;
+        for (i = 0; i < t->count; i++) {
             char child[512];
             snprintf(child, sizeof child, "%s[%u]", name, i);
             collect_diff_type(b, child, file, addr + (uint64_t)i * t->target->size,
