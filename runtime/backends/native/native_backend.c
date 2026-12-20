@@ -3396,7 +3396,7 @@ static void host_trace_line(unsigned int unit_tag, int local_id, int depth)
             z->trace_ring[pos].func = sl->func ? sl->func : "";
         }
     }
-    if (z->dbg_cb && lid != z->dbg_last_lid) {
+    if (z->dbg_cb && (lid != z->dbg_last_lid || z->dbg_mode == SIM_DBG_PAUSE)) {
         int hit = 0;
         const char *reason = NULL;
         z->dbg_last_lid = lid;
