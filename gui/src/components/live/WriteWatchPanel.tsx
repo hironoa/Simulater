@@ -10,6 +10,9 @@ export function WriteWatchPanel() {
   const live = liveController();
   const step = useLiveStore((s) => s.sim.step);
   const files = useTraceStore((s) => s.files);
+  const dbgPaused = useTraceStore((s) => s.debug.paused);
+  const dbgFileId = useTraceStore((s) => s.debug.fileId);
+  const dbgLine = useTraceStore((s) => s.debug.line);
   const [supported, setSupported] = useState(true);
   const [watched, setWatched] = useState<WriteWatchItem[]>([]);
   const [events, setEvents] = useState<WriteWatchEvent[]>([]);
@@ -30,7 +33,7 @@ export function WriteWatchPanel() {
 
   useEffect(() => {
     void refresh();
-  }, [step]);
+  }, [step, dbgPaused, dbgFileId, dbgLine]);
 
   const addWatch = async () => {
     const nm = input.trim();
