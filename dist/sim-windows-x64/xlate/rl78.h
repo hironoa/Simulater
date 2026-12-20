@@ -94,6 +94,9 @@ uint16_t rl78_read16(rl78_cpu *cpu, uint32_t addr);
 void rl78_write16(rl78_cpu *cpu, uint32_t addr, uint16_t val);
 /* Direct pointer to the unmodified 1 MB backing store (advanced use). */
 uint8_t *rl78_memory(rl78_cpu *cpu);
+/* Unhooked bus read/write preserving SFR/register/MDU/ROM/mirror semantics (for write hooks). */
+uint8_t rl78_bus_read8(rl78_cpu *cpu, uint32_t addr);
+void rl78_bus_write(rl78_cpu *cpu, uint32_t addr, uint32_t val, int size);
 
 /* ---- registers --------------------------------------------------------- */
 typedef enum {
