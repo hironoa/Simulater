@@ -1580,6 +1580,15 @@ static void reset_locked(void)
 
 static void free_play_locked(void);
 
+static void abort_dbg_pause_locked(void)
+{
+    if (!G.dbg_paused) return;
+    G.dbg_aborted = 1;
+    G.dbg_next_action = SIM_DBG_ABORT;
+    sim_cond_broadcast(G.cv);
+    while (G.dbg_paused) sim_cond_wait(G.cv, G.mu, 10);
+}
+
 static void api_control(sim_sock s, req_t *r)
 {
     sj_value *v = parse_body(s, r);
@@ -1659,12 +1668,7 @@ static void api_control(sim_sock s, req_t *r)
     if (have_speed) G.speed = speed;
     if (have_period) G.period_ms = period;
     if (nf) {
-        if (G.dbg_paused) {
-            G.dbg_aborted = 1;
-            G.dbg_next_action = SIM_DBG_ABORT;
-            sim_cond_broadcast(G.cv);
-            while (G.dbg_paused) sim_cond_wait(G.cv, G.mu, 10);
-        }
+        abort_dbg_pause_locked();
         /* 対象関数が変わったらターゲットをリセットして記録を区切る（前の関数の記録は消す）。
          * sim run は mod ブロックの初めにリセットするので、保存した CSV を再実行すると同じ結果になる */
         commit_func_locked(fn, nf);
@@ -1679,12 +1683,7 @@ static void api_control(sim_sock s, req_t *r)
         G.budget += steps;
     } else if (strcmp(cmd, "reset") == 0) {
         G.running = 0;
-        if (G.dbg_paused) {
-            G.dbg_aborted = 1;
-            G.dbg_next_action = SIM_DBG_ABORT;
-            sim_cond_broadcast(G.cv);
-            while (G.dbg_paused) sim_cond_wait(G.cv, G.mu, 10);
-        }
+        abort_dbg_pause_locked();
         reset_locked();
     }
     state_changed();
@@ -1828,6 +1827,7 @@ static void api_load_csv(sim_sock s, req_t *r)
     }
     G.running = 0;
     G.budget = 0;
+    abort_dbg_pause_locked();
     G.dropped.len = 0;
     if (nf) commit_func_locked(t.func, nf);
     free_play_locked();

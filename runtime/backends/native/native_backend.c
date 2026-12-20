@@ -3492,6 +3492,8 @@ static void host_write_post(const void *dst, unsigned int size, unsigned int uni
                 break;
             }
         }
+    } else if (z->ww_path_last_lid >= 0) {
+        lid = z->ww_path_last_lid;
     } else if (z->trace_last_lid >= 0) {
         lid = z->trace_last_lid;
     }
