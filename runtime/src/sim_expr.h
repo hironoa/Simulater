@@ -76,6 +76,8 @@ int sim_ref_is_multi(const sim_ref *r);         /* 複数要素（&arr、*ptr、
 int sim_ref_is_return(const sim_ref *r);        /* func@@ */
 int sim_ref_writable(const sim_ref *r);
 const sim_type *sim_ref_type(const sim_ref *r); /* 式の型（複数要素なら要素の型） */
+/* メモリ上の変数参照なら先頭アドレスとバイト数を返す（引数・戻り値なら -1） */
+int sim_ref_locate(sim_ctx *c, const sim_ref *r, uint64_t *addr, uint32_t *size, char *err, size_t errlen);
 
 /* セルの値 */
 enum { SIM_ITEM_INT, SIM_ITEM_FLOAT };

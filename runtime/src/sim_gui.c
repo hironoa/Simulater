@@ -8,6 +8,8 @@
 #include <errno.h>
 #ifdef _WIN32
 #include <windows.h>
+#else
+#include <iconv.h>
 #endif
 #include <stdio.h>
 #include <stdlib.h>
@@ -28,6 +30,19 @@ typedef struct { char *name; sim_ref *ref; sim_cellval val; char *text; int col;
  * エクスポートはこの文字列を使う。入力は書いたセルの元の文字列（'XYZ'、1|2|3、0x78 など）、
  * 出力は sim run が結果 CSV に書くのと同じ表記（配列は全要素）なので、保存した CSV を再実行すると同じ結果になる */
 typedef struct { uint64_t step; int nout, nin; double *v; char *txt; } rec_row;
+
+typedef enum {
+    TRIG_EQ = 0, TRIG_NE, TRIG_GT, TRIG_GE, TRIG_LT, TRIG_LE, TRIG_CHANGED
+} trig_op_t;
+
+typedef struct {
+    char *name;
+    sim_ref *ref;
+    trig_op_t op;
+    double value;
+    int has_prev;
+    double prev;
+} trig_cond_t;
 
 typedef struct {
     sim_ctx *c;
@@ -82,6 +97,39 @@ typedef struct {
 
     char html_path[4096];
     int port;
+
+    /* リアルタイムソースコードトレース */
+    int trace_enabled;
+    char trace_func_filter[256];
+    size_t trace_max_events;
+    uint64_t trace_ver;
+
+    /* 行ブレークポイント・ステップ実行 */
+    int dbg_paused;
+    int dbg_file_id;
+    uint32_t dbg_line;
+    char dbg_func[256];
+    char dbg_reason[32];
+    int dbg_next_action;    /* -2 = 待機中, SIM_DBG_* = 次のアクション */
+    int dbg_aborted;
+
+    /* オシロスコープ型・条件トリガ停止 */
+    int trig_enabled;
+    int trig_or;            /* 0 = AND（すべて成立）, 1 = OR（いずれか成立） */
+    uint32_t trig_post_steps;
+    int trig_armed;
+    uint32_t trig_countdown;
+    int trig_fired;
+    uint64_t trig_fired_step;
+    char trig_summary[256];
+    trig_cond_t *trigs;
+    int ntrigs;
+
+    /* 変数書き換え元の逆引き */
+    char **ww_names;
+    uint64_t *ww_addrs;
+    uint32_t *ww_sizes;
+    int nww;
 } gui_t;
 
 static gui_t G;
@@ -109,6 +157,7 @@ static void rec_clear(void)
     }
     G.total = 0;
     G.epoch++;
+    G.trace_ver++;
 }
 
 /* in = 入力 nin 個のセルの文字列（NULL は値なし） */
@@ -306,6 +355,56 @@ done:
     return 0;
 }
 
+static void eval_triggers_locked(void)
+{
+    int i, matched = 0, evaluated = 0;
+    if (!G.trig_enabled || G.ntrigs <= 0) return;
+    if (G.trig_armed) {
+        if (G.trig_countdown > 0) G.trig_countdown--;
+        if (G.trig_countdown == 0) {
+            G.trig_armed = 0;
+            G.running = 0;
+            G.budget = 0;
+            state_changed();
+            values_changed();
+        }
+        return;
+    }
+    for (i = 0; i < G.ntrigs; i++) {
+        trig_cond_t *t = &G.trigs[i];
+        double v = 0;
+        int ok = 0;
+        if (!t->ref || sim_ref_read_double(G.c, t->ref, &v) != 0) continue;
+        evaluated++;
+        switch (t->op) {
+        case TRIG_EQ: ok = (v == t->value); break;
+        case TRIG_NE: ok = (v != t->value); break;
+        case TRIG_GT: ok = (v > t->value); break;
+        case TRIG_GE: ok = (v >= t->value); break;
+        case TRIG_LT: ok = (v < t->value); break;
+        case TRIG_LE: ok = (v <= t->value); break;
+        case TRIG_CHANGED: ok = (t->has_prev && v != t->prev); break;
+        }
+        t->prev = v;
+        t->has_prev = 1;
+        if (ok) matched++;
+    }
+    if (evaluated > 0 && (G.trig_or ? matched > 0 : matched == evaluated)) {
+        G.trig_fired = 1;
+        G.trig_fired_step = G.step;
+        snprintf(G.trig_summary, sizeof G.trig_summary, "ステップ %llu でトリガ成立", (unsigned long long)G.step);
+        if (G.trig_post_steps == 0) {
+            G.running = 0;
+            G.budget = 0;
+        } else {
+            G.trig_armed = 1;
+            G.trig_countdown = G.trig_post_steps;
+        }
+        state_changed();
+        values_changed();
+    }
+}
+
 static void do_step_locked(void)
 {
     char err[1024];
@@ -316,7 +415,15 @@ static void do_step_locked(void)
         free(in);
         return;
     }
+    if ((G.trace_enabled || G.nww > 0) && G.b->trace_begin_cycle)
+        G.b->trace_begin_cycle(G.b, (uint32_t)(G.step + 1));
     if (sim_ctx_func(G.c) && sim_ctx_call(G.c, err, sizeof err)) {
+        if (G.dbg_aborted) {
+            G.dbg_aborted = 0;
+            for (i = 0; i < G.nin_cols; i++) free(in[i]);
+            free(in);
+            return;
+        }
         char msg[1200];
         snprintf(msg, sizeof msg, "%s リセットしてからやり直してください。", err);
         set_error(msg);
@@ -324,6 +431,7 @@ static void do_step_locked(void)
         G.running = 0;
         G.budget = 0;
         G.play_active = 0;
+        if (G.trace_enabled) G.trace_ver++;
         state_changed();
         values_changed();   /* 入力と関数の途中までの実行でメモリが変わっている */
         for (i = 0; i < G.nin_cols; i++) free(in[i]);
@@ -331,7 +439,9 @@ static void do_step_locked(void)
         return;
     }
     G.step++;
+    if (G.trace_enabled || G.nww > 0) G.trace_ver++;
     rec_push(G.step, in, nin);
+    eval_triggers_locked();
     for (i = 0; i < G.nin_cols; i++) free(in[i]);
     free(in);
     if (G.play_active && G.play_pos >= G.play.nrows) {
@@ -526,8 +636,12 @@ static void json_state(sim_buf *b)
     sim_buf_add(b, G.dropped.p ? G.dropped.p : "", G.dropped.len);
     sim_buf_adds(b, "],\"pending\":");
     json_pending(b);
+    sim_buf_printf(b, ",\"trigger\":{\"enabled\":%s,\"fired\":%s,\"firedStep\":%llu,\"summary\":",
+                   G.trig_enabled ? "true" : "false",
+                   G.trig_fired ? "true" : "false", (unsigned long long)G.trig_fired_step);
+    sim_buf_json_str(b, G.trig_summary);
     /* step の残り（0 でなければ step を実行中。running も真になる） */
-    sim_buf_printf(b, ",\"stepsLeft\":%llu}", (unsigned long long)G.budget);
+    sim_buf_printf(b, "},\"stepsLeft\":%llu}", (unsigned long long)G.budget);
 }
 
 static void json_watch_names(sim_buf *b)
@@ -635,8 +749,7 @@ static void send_resp(sim_sock s, int code, const char *ctype, const char *body,
     sim_buf h;
     sim_buf_init(&h);
     sim_buf_printf(&h, "HTTP/1.1 %d %s\r\nContent-Type: %s\r\nContent-Length: %zu\r\n"
-                       "Cache-Control: no-store\r\nAccess-Control-Allow-Origin: *\r\n"
-                       "Access-Control-Allow-Headers: Content-Type\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\n"
+                       "Cache-Control: no-store\r\n"
                        "%sConnection: close\r\n\r\n",
                    code, status_text(code), ctype, n, extra ? extra : "");
     sim_send_all(s, h.p, h.len);
@@ -752,7 +865,8 @@ static void api_info(sim_sock s)
         if (i) sim_buf_addc(&b, ',');
         sim_buf_json_str(&b, G.b->func_at(G.b, i)->name);
     }
-    sim_buf_adds(&b, "],\"state\":");
+    sim_buf_printf(&b, "],\"traceSupported\":%s,\"state\":",
+                   (G.b->src_file_count && G.b->trace_configure && G.b->src_file_count(G.b) > 0) ? "true" : "false");
     json_state(&b);
     sim_buf_addc(&b, '}');
     sim_mutex_unlock(G.mu);
@@ -1107,11 +1221,12 @@ static void api_init(sim_sock sock, req_t *r)
         for (int i = 0; i < n; i++) free_hold(&items[i]);
         free(items); free(every);
     }
+    int need_reset_snap = G.need_reset;
     sim_mutex_unlock(G.mu);
     if (errors.len) {
         sim_buf out; sim_buf_init(&out); sim_buf_adds(&out, "{\"errors\":[");
         sim_buf_add(&out, errors.p, errors.len); sim_buf_adds(&out, "]}"); send_json(sock, 400, &out); sim_buf_free(&out);
-    } else if (G.need_reset) send_error(sock, 400, "リセットが必要です");
+    } else if (need_reset_snap) send_error(sock, 400, "リセットが必要です");
     else send_resp(sock, 200, "application/json", "{\"ok\":true}", 11, NULL);
     sim_buf_free(&errors); sj_free(doc);
 }
@@ -1450,6 +1565,12 @@ static void reset_locked(void)
     G.overrun = 0;
     G.budget = 0;
     G.play_pos = 0;
+    G.trig_armed = 0;
+    G.trig_countdown = 0;
+    G.trig_fired = 0;
+    G.trig_fired_step = 0;
+    G.trig_summary[0] = 0;
+    for (int i = 0; i < G.ntrigs; i++) G.trigs[i].has_prev = 0;
     rec_clear();
     reresolve_locked();
     rebuild_cols_locked();   /* 記録が空なので、列は CSV の入力列と残った固定・監視だけから組み直す */
@@ -1538,6 +1659,12 @@ static void api_control(sim_sock s, req_t *r)
     if (have_speed) G.speed = speed;
     if (have_period) G.period_ms = period;
     if (nf) {
+        if (G.dbg_paused) {
+            G.dbg_aborted = 1;
+            G.dbg_next_action = SIM_DBG_ABORT;
+            sim_cond_broadcast(G.cv);
+            while (G.dbg_paused) sim_cond_wait(G.cv, G.mu, 10);
+        }
         /* 対象関数が変わったらターゲットをリセットして記録を区切る（前の関数の記録は消す）。
          * sim run は mod ブロックの初めにリセットするので、保存した CSV を再実行すると同じ結果になる */
         commit_func_locked(fn, nf);
@@ -1552,6 +1679,12 @@ static void api_control(sim_sock s, req_t *r)
         G.budget += steps;
     } else if (strcmp(cmd, "reset") == 0) {
         G.running = 0;
+        if (G.dbg_paused) {
+            G.dbg_aborted = 1;
+            G.dbg_next_action = SIM_DBG_ABORT;
+            sim_cond_broadcast(G.cv);
+            while (G.dbg_paused) sim_cond_wait(G.cv, G.mu, 10);
+        }
         reset_locked();
     }
     state_changed();
@@ -1565,7 +1698,7 @@ static void api_control(sim_sock s, req_t *r)
         int timed_out = 0;
         for (;;) {
             uint64_t el;
-            if (G.budget == 0 || G.step >= target || G.epoch != ep) break;
+            if (G.budget == 0 || G.step >= target || G.epoch != ep || G.dbg_paused) break;
             el = sim_now_ns() - t0;
             if (el >= 5000000000ULL) { timed_out = 1; break; }
             sim_cond_wait(G.cv, G.mu, 20);   /* 残りが 0 になれば通知で起きる。ほかの step の追加分は 20ms ごとに見る */
@@ -1841,11 +1974,879 @@ static void api_export(sim_sock s)
     sim_buf_free(&b);
 }
 
+static void api_source_files(sim_sock s)
+{
+    sim_buf b;
+    size_t i, n = 0;
+    int supported;
+    sim_buf_init(&b);
+    sim_mutex_lock(G.mu);
+    supported = G.b->src_file_count && G.b->src_file_at && G.b->trace_configure;
+    if (supported) n = G.b->src_file_count(G.b);
+    sim_buf_printf(&b, "{\"supported\":%s,\"files\":[", (supported && n > 0) ? "true" : "false");
+    for (i = 0; i < n; i++) {
+        const sim_src_file *sf = G.b->src_file_at(G.b, i);
+        if (!sf) continue;
+        if (i) sim_buf_addc(&b, ',');
+        sim_buf_printf(&b, "{\"id\":%d,\"name\":", sf->id);
+        sim_buf_json_str(&b, sf->name ? sf->name : "");
+        sim_buf_printf(&b, ",\"available\":%s}", (sf->path && sf->path[0]) ? "true" : "false");
+    }
+    sim_buf_adds(&b, "]}");
+    sim_mutex_unlock(G.mu);
+    send_json(s, 200, &b);
+    sim_buf_free(&b);
+}
+
+static void append_utf8_cp(sim_buf *b, uint32_t cp)
+{
+    if (cp < 0x80u) {
+        sim_buf_addc(b, (char)cp);
+    } else if (cp < 0x800u) {
+        sim_buf_addc(b, (char)(0xC0u | (cp >> 6)));
+        sim_buf_addc(b, (char)(0x80u | (cp & 0x3Fu)));
+    } else if (cp < 0x10000u) {
+        sim_buf_addc(b, (char)(0xE0u | (cp >> 12)));
+        sim_buf_addc(b, (char)(0x80u | ((cp >> 6) & 0x3Fu)));
+        sim_buf_addc(b, (char)(0x80u | (cp & 0x3Fu)));
+    } else if (cp <= 0x10FFFFu) {
+        sim_buf_addc(b, (char)(0xF0u | (cp >> 18)));
+        sim_buf_addc(b, (char)(0x80u | ((cp >> 12) & 0x3Fu)));
+        sim_buf_addc(b, (char)(0x80u | ((cp >> 6) & 0x3Fu)));
+        sim_buf_addc(b, (char)(0x80u | (cp & 0x3Fu)));
+    } else {
+        sim_buf_add(b, "\xEF\xBF\xBD", 3);
+    }
+}
+
+static char *decode_utf16(const uint8_t *p, size_t len, int be, size_t *outlen)
+{
+    sim_buf b;
+    size_t i = 0;
+    sim_buf_init(&b);
+    while (i + 1 < len) {
+        uint16_t u = be ? (uint16_t)((p[i] << 8) | p[i + 1]) : (uint16_t)(p[i] | (p[i + 1] << 8));
+        i += 2;
+        if (u >= 0xD800u && u <= 0xDBFFu && i + 1 < len) {
+            uint16_t u2 = be ? (uint16_t)((p[i] << 8) | p[i + 1]) : (uint16_t)(p[i] | (p[i + 1] << 8));
+            if (u2 >= 0xDC00u && u2 <= 0xDFFFu) {
+                i += 2;
+                append_utf8_cp(&b, 0x10000u + (((uint32_t)(u - 0xD800u) << 10) | (uint32_t)(u2 - 0xDC00u)));
+                continue;
+            }
+        }
+        append_utf8_cp(&b, u);
+    }
+    if (outlen) *outlen = b.len;
+    sim_buf_cstr(&b);
+    return b.p ? b.p : sim_xstrdup("");
+}
+
+static void score_sjis(const uint8_t *p, size_t len, long *score, size_t *errs)
+{
+    size_t i = 0;
+    long sc = 0;
+    size_t er = 0;
+    while (i < len) {
+        uint8_t c = p[i];
+        if (c < 0x80u) { i++; continue; }
+        if (c >= 0xA1u && c <= 0xDFu) { sc += 1; i++; continue; }
+        if (((c >= 0x81u && c <= 0x9Fu) || (c >= 0xE0u && c <= 0xFCu)) && i + 1 < len) {
+            uint8_t c2 = p[i + 1];
+            if ((c2 >= 0x40u && c2 <= 0x7Eu) || (c2 >= 0x80u && c2 <= 0xFCu)) {
+                sc += 2;
+                i += 2;
+                continue;
+            }
+        }
+        sc -= 10;
+        er++;
+        i++;
+    }
+    *score = sc;
+    *errs = er;
+}
+
+static void score_eucjp(const uint8_t *p, size_t len, long *score, size_t *errs)
+{
+    size_t i = 0;
+    long sc = 0;
+    size_t er = 0;
+    while (i < len) {
+        uint8_t c = p[i];
+        if (c < 0x80u) { i++; continue; }
+        if (c >= 0xA1u && c <= 0xFEu && i + 1 < len && p[i + 1] >= 0xA1u && p[i + 1] <= 0xFEu) {
+            sc += 2;
+            i += 2;
+            continue;
+        }
+        if (c == 0x8Eu && i + 1 < len && p[i + 1] >= 0xA1u && p[i + 1] <= 0xDFu) {
+            sc += 2;
+            i += 2;
+            continue;
+        }
+        if (c == 0x8Fu && i + 2 < len && p[i + 1] >= 0xA1u && p[i + 1] <= 0xFEu &&
+            p[i + 2] >= 0xA1u && p[i + 2] <= 0xFEu) {
+            sc += 2;
+            i += 3;
+            continue;
+        }
+        sc -= 10;
+        er++;
+        i++;
+    }
+    *score = sc;
+    *errs = er;
+}
+
+static char *convert_mb_to_utf8(const char *data, size_t len, const char *enc, size_t *outlen)
+{
+#ifdef _WIN32
+    UINT cp = CP_ACP;
+    int wn, n;
+    wchar_t *w;
+    char *s;
+    if (!strcmp(enc, "CP932")) cp = 932;
+    else if (!strcmp(enc, "EUC-JP")) cp = 20932;
+    else if (!strcmp(enc, "CP1252")) cp = 1252;
+    if (len > 0x3FFFFFFFu) return NULL;
+    wn = MultiByteToWideChar(cp, 0, data, (int)len, NULL, 0);
+    if (wn <= 0) return NULL;
+    w = malloc((size_t)wn * sizeof *w);
+    if (!w) return NULL;
+    MultiByteToWideChar(cp, 0, data, (int)len, w, wn);
+    n = WideCharToMultiByte(CP_UTF8, 0, w, wn, NULL, 0, NULL, NULL);
+    s = n > 0 ? malloc((size_t)n + 1) : NULL;
+    if (!s) { free(w); return NULL; }
+    WideCharToMultiByte(CP_UTF8, 0, w, wn, s, n, NULL, NULL);
+    s[n] = 0;
+    free(w);
+    if (outlen) *outlen = (size_t)n;
+    return s;
+#else
+    iconv_t cd = iconv_open("UTF-8", enc);
+    sim_buf b;
+    char *inptr = (char *)data;
+    size_t inleft = len;
+    if (cd == (iconv_t)-1) {
+        if (!strcmp(enc, "CP932")) cd = iconv_open("UTF-8", "SHIFT_JIS");
+        else if (!strcmp(enc, "CP1252")) cd = iconv_open("UTF-8", "ISO-8859-1");
+        if (cd == (iconv_t)-1) return NULL;
+    }
+    sim_buf_init(&b);
+    while (inleft > 0) {
+        char tmp[1024];
+        char *outptr = tmp;
+        size_t outleft = sizeof tmp;
+        size_t rc = iconv(cd, &inptr, &inleft, &outptr, &outleft);
+        if (outptr > tmp) sim_buf_add(&b, tmp, (size_t)(outptr - tmp));
+        if (rc == (size_t)-1) {
+            if (errno == E2BIG) continue;
+            sim_buf_add(&b, "\xEF\xBF\xBD", 3);
+            if (inleft > 0) { inptr++; inleft--; }
+        }
+    }
+    iconv_close(cd);
+    if (outlen) *outlen = b.len;
+    sim_buf_cstr(&b);
+    return b.p ? b.p : sim_xstrdup("");
+#endif
+}
+
+static char *sim_text_to_utf8(const char *data, size_t len, size_t *outlen, const char **enc_out)
+{
+    const uint8_t *p = (const uint8_t *)data;
+    if (!data || !len) {
+        if (enc_out) *enc_out = "UTF-8";
+        if (outlen) *outlen = 0;
+        return sim_xstrdup("");
+    }
+    if (len >= 3 && p[0] == 0xEFu && p[1] == 0xBBu && p[2] == 0xBFu) {
+        if (enc_out) *enc_out = "UTF-8";
+        if (outlen) *outlen = len - 3;
+        return sim_xstrndup(data + 3, len - 3);
+    }
+    if (len >= 2 && p[0] == 0xFFu && p[1] == 0xFEu) {
+        if (enc_out) *enc_out = "UTF-16LE";
+        return decode_utf16(p + 2, len - 2, 0, outlen);
+    }
+    if (len >= 2 && p[0] == 0xFEu && p[1] == 0xFFu) {
+        if (enc_out) *enc_out = "UTF-16BE";
+        return decode_utf16(p + 2, len - 2, 1, outlen);
+    }
+    if (len >= 4 && (len & 1u) == 0) {
+        size_t i, z_even = 0, z_odd = 0, sample = len < 512 ? len : 512;
+        for (i = 0; i < sample; i += 2) {
+            if (p[i] == 0) z_even++;
+            if (p[i + 1] == 0) z_odd++;
+        }
+        if (z_odd > sample / 8 && z_even == 0) {
+            if (enc_out) *enc_out = "UTF-16LE";
+            return decode_utf16(p, len, 0, outlen);
+        }
+        if (z_even > sample / 8 && z_odd == 0) {
+            if (enc_out) *enc_out = "UTF-16BE";
+            return decode_utf16(p, len, 1, outlen);
+        }
+    }
+    if (sim_utf8_valid(data, len)) {
+        if (enc_out) *enc_out = "UTF-8";
+        if (outlen) *outlen = len;
+        return sim_xstrndup(data, len);
+    }
+    {
+        long sj_sc = 0, eu_sc = 0;
+        size_t sj_er = 0, eu_er = 0;
+        const char *enc = "CP932";
+        const char *disp = "Shift_JIS";
+        char *conv;
+        score_sjis(p, len, &sj_sc, &sj_er);
+        score_eucjp(p, len, &eu_sc, &eu_er);
+        if (eu_er < sj_er || (eu_er == sj_er && eu_sc > sj_sc)) {
+            enc = "EUC-JP";
+            disp = "EUC-JP";
+        } else if (sj_er > 0 && sj_sc < 0 && eu_sc < 0) {
+            enc = "CP1252";
+            disp = "Windows-1252";
+        }
+        conv = convert_mb_to_utf8(data, len, enc, outlen);
+        if (conv) {
+            if (enc_out) *enc_out = disp;
+            return conv;
+        }
+    }
+    if (enc_out) *enc_out = "unknown";
+    if (outlen) *outlen = len;
+    return sim_xstrndup(data, len);
+}
+
+static void api_source(sim_sock s, req_t *r)
+{
+    char id_s[32] = "";
+    uint64_t id;
+    char *path = NULL, *name = NULL, *text = NULL;
+    size_t len = 0;
+    sim_buf b;
+    if (!query_param(r->query, "id", id_s, sizeof id_s) || sim_parse_uint(id_s, UINT32_MAX, &id)) {
+        send_error(s, 400, "id は 0 以上の整数にしてください");
+        return;
+    }
+    sim_mutex_lock(G.mu);
+    if (G.b->src_file_count && G.b->src_file_at && id < G.b->src_file_count(G.b)) {
+        const sim_src_file *sf = G.b->src_file_at(G.b, (size_t)id);
+        if (sf && sf->path && sf->path[0]) {
+            path = sim_xstrdup(sf->path);
+            name = sim_xstrdup(sf->name ? sf->name : "");
+        }
+    }
+    sim_mutex_unlock(G.mu);
+    if (!path) {
+        send_error(s, 404, "ソースファイルが見つかりません（sim.cfg の src_dir でフォルダを指定してください）");
+        return;
+    }
+    text = sim_read_file(path, &len);
+    free(path);
+    if (!text) {
+        free(name);
+        send_error(s, 404, "ソースファイルを読めません");
+        return;
+    }
+    {
+        size_t ulen = 0;
+        const char *enc = "UTF-8";
+        char *ut = sim_text_to_utf8(text, len, &ulen, &enc);
+        free(text);
+        sim_buf_init(&b);
+        sim_buf_printf(&b, "{\"id\":%u,\"name\":", (unsigned)id);
+        sim_buf_json_str(&b, name);
+        sim_buf_adds(&b, ",\"encoding\":");
+        sim_buf_json_str(&b, enc);
+        sim_buf_adds(&b, ",\"content\":");
+        sim_buf_json_strn(&b, ut, ulen);
+        sim_buf_addc(&b, '}');
+        free(ut);
+    }
+    free(name);
+    send_json(s, 200, &b);
+    sim_buf_free(&b);
+}
+
+static void api_trace_config(sim_sock s, req_t *r)
+{
+    sj_value *doc, *v;
+    sim_trace_cfg cfg;
+    int do_clear = 0;
+    sim_buf b;
+    doc = sj_parse(r->body ? r->body : "", r->body_len, NULL, 0);
+    if (!doc || doc->type != SJ_OBJ) { sj_free(doc); send_error(s, 400, "JSON が不正です"); return; }
+    sim_mutex_lock(G.mu);
+    if (!G.b->trace_configure) {
+        sim_mutex_unlock(G.mu);
+        sj_free(doc);
+        send_error(s, 400, "このバックエンドはソースコードトレースに対応していません");
+        return;
+    }
+    if ((v = sj_get(doc, "enabled")) && v->type == SJ_BOOL) G.trace_enabled = v->num ? 1 : 0;
+    if ((v = sj_get(doc, "funcFilter")) && v->type == SJ_STR)
+        snprintf(G.trace_func_filter, sizeof G.trace_func_filter, "%s", v->str);
+    if ((v = sj_get(doc, "maxEvents")) && v->type == SJ_NUM && v->num >= 100 && v->num <= 100000)
+        G.trace_max_events = (size_t)v->num;
+    if ((v = sj_get(doc, "clear")) && v->type == SJ_BOOL && v->num) do_clear = 1;
+    if (!G.trace_max_events) G.trace_max_events = 2000;
+    cfg.enabled = G.trace_enabled;
+    cfg.func_filter = G.trace_func_filter;
+    cfg.max_events = G.trace_max_events;
+    G.b->trace_configure(G.b, &cfg);
+    if (do_clear && G.b->trace_clear) G.b->trace_clear(G.b);
+    G.trace_ver++;
+    sim_cond_broadcast(G.cv);
+    sim_buf_init(&b);
+    sim_buf_printf(&b, "{\"enabled\":%s,\"funcFilter\":", G.trace_enabled ? "true" : "false");
+    sim_buf_json_str(&b, G.trace_func_filter);
+    sim_buf_printf(&b, ",\"maxEvents\":%zu}", G.trace_max_events);
+    sim_mutex_unlock(G.mu);
+    sj_free(doc);
+    send_json(s, 200, &b);
+    sim_buf_free(&b);
+}
+
+static void json_debug_state(sim_buf *b)
+{
+    sim_buf_printf(b, "{\"paused\":%s,\"fileId\":%d,\"line\":%u,\"func\":",
+                   G.dbg_paused ? "true" : "false", G.dbg_paused ? G.dbg_file_id : -1,
+                   G.dbg_paused ? G.dbg_line : 0u);
+    sim_buf_json_str(b, G.dbg_paused ? G.dbg_func : "");
+    sim_buf_adds(b, ",\"reason\":");
+    sim_buf_json_str(b, G.dbg_paused ? G.dbg_reason : "");
+    sim_buf_addc(b, '}');
+}
+
+static void json_breakpoints(sim_buf *b)
+{
+    size_t i, n = 0;
+    sim_bp_loc *bps = NULL;
+    if (G.b->bp_list) {
+        n = G.b->bp_list(G.b, NULL, 0);
+        if (n > 0) {
+            if (n > 1024) n = 1024;
+            bps = sim_xmalloc(n * sizeof *bps);
+            n = G.b->bp_list(G.b, bps, n);
+        }
+    }
+    sim_buf_addc(b, '[');
+    for (i = 0; i < n; i++) {
+        if (i) sim_buf_addc(b, ',');
+        sim_buf_printf(b, "{\"fileId\":%d,\"line\":%u}", bps[i].file_id, bps[i].line);
+    }
+    sim_buf_addc(b, ']');
+    free(bps);
+}
+
+static int gui_dbg_pause_cb(void *ctx, const sim_dbg_state *st)
+{
+    int act;
+    (void)ctx;
+    G.dbg_paused = 1;
+    G.dbg_file_id = st->file_id;
+    G.dbg_line = st->line;
+    snprintf(G.dbg_func, sizeof G.dbg_func, "%s", st->func ? st->func : "");
+    snprintf(G.dbg_reason, sizeof G.dbg_reason, "%s", st->reason ? st->reason : "");
+    G.dbg_next_action = -2;
+    G.trace_ver++;
+    state_changed();
+    values_changed();
+    while (G.dbg_next_action == -2) sim_cond_wait(G.cv, G.mu, 50);
+    act = G.dbg_next_action;
+    G.dbg_paused = 0;
+    G.dbg_next_action = -2;
+    G.trace_ver++;
+    state_changed();
+    return act;
+}
+
+static const char *trig_op_str(trig_op_t op)
+{
+    switch (op) {
+    case TRIG_EQ: return "==";
+    case TRIG_NE: return "!=";
+    case TRIG_GT: return ">";
+    case TRIG_GE: return ">=";
+    case TRIG_LT: return "<";
+    case TRIG_LE: return "<=";
+    case TRIG_CHANGED: return "changed";
+    }
+    return "==";
+}
+
+static int parse_trig_op(const char *s, trig_op_t *out)
+{
+    if (!strcmp(s, "==")) *out = TRIG_EQ;
+    else if (!strcmp(s, "!=")) *out = TRIG_NE;
+    else if (!strcmp(s, ">")) *out = TRIG_GT;
+    else if (!strcmp(s, ">=")) *out = TRIG_GE;
+    else if (!strcmp(s, "<")) *out = TRIG_LT;
+    else if (!strcmp(s, "<=")) *out = TRIG_LE;
+    else if (!strcmp(s, "changed")) *out = TRIG_CHANGED;
+    else return -1;
+    return 0;
+}
+
+static void json_triggers(sim_buf *b)
+{
+    int i;
+    sim_buf_printf(b, "{\"enabled\":%s,\"mode\":\"%s\",\"postSteps\":%u,\"fired\":%s,\"firedStep\":%llu,\"summary\":",
+                   G.trig_enabled ? "true" : "false", G.trig_or ? "or" : "and",
+                   G.trig_post_steps, G.trig_fired ? "true" : "false",
+                   (unsigned long long)G.trig_fired_step);
+    sim_buf_json_str(b, G.trig_summary);
+    sim_buf_adds(b, ",\"conditions\":[");
+    for (i = 0; i < G.ntrigs; i++) {
+        if (i) sim_buf_addc(b, ',');
+        sim_buf_adds(b, "{\"name\":");
+        sim_buf_json_str(b, G.trigs[i].name);
+        sim_buf_adds(b, ",\"op\":");
+        sim_buf_json_str(b, trig_op_str(G.trigs[i].op));
+        sim_buf_adds(b, ",\"value\":");
+        sim_buf_json_num(b, G.trigs[i].value);
+        sim_buf_addc(b, '}');
+    }
+    sim_buf_adds(b, "]}");
+}
+
+static void json_write_watch(sim_buf *b, uint64_t after_seq)
+{
+    int i;
+    sim_write_event *evs = NULL;
+    size_t nevs = 0, k;
+    uint64_t latest = after_seq;
+    sim_buf_adds(b, "{\"supported\":");
+    sim_buf_adds(b, (G.b->write_watch_add && G.b->write_watch_read) ? "true" : "false");
+    sim_buf_adds(b, ",\"watched\":[");
+    for (i = 0; i < G.nww; i++) {
+        if (i) sim_buf_addc(b, ',');
+        sim_buf_adds(b, "{\"name\":");
+        sim_buf_json_str(b, G.ww_names[i]);
+        sim_buf_printf(b, ",\"addr\":%llu,\"size\":%u}", (unsigned long long)G.ww_addrs[i], G.ww_sizes[i]);
+    }
+    sim_buf_adds(b, "],\"events\":[");
+    if (G.b->write_watch_read) {
+        size_t cap = 500;
+        evs = sim_xmalloc(cap * sizeof *evs);
+        nevs = G.b->write_watch_read(G.b, after_seq, evs, cap);
+        if (nevs > cap) nevs = cap;
+        for (k = 0; k < nevs; k++) {
+            if (k) sim_buf_addc(b, ',');
+            sim_buf_printf(b, "{\"seq\":%llu,\"cycle\":%u,\"varName\":",
+                           (unsigned long long)evs[k].seq, evs[k].cycle);
+            sim_buf_json_str(b, evs[k].var_name ? evs[k].var_name : "");
+            sim_buf_printf(b, ",\"oldVal\":%llu,\"newVal\":%llu,\"pc\":%u,\"fileId\":%d,\"line\":%u,\"func\":",
+                           (unsigned long long)evs[k].old_val, (unsigned long long)evs[k].new_val,
+                           evs[k].pc, evs[k].file_id, evs[k].line);
+            sim_buf_json_str(b, evs[k].func ? evs[k].func : "");
+            sim_buf_addc(b, '}');
+            if (evs[k].seq > latest) latest = evs[k].seq;
+        }
+        free(evs);
+    }
+    sim_buf_printf(b, "],\"latestSeq\":%llu}", (unsigned long long)latest);
+}
+
+static void api_write_watch_detail(sim_sock s, req_t *r)
+{
+    char seq_s[32] = "";
+    uint64_t seq = 0;
+    sim_call_frame frames[32];
+    sim_path_step steps[256];
+    sim_path_step *clines = NULL;
+    size_t nf = 0, ns = 0, nc = 0, i;
+    int rc;
+    sim_buf b;
+    if (!query_param(r->query, "seq", seq_s, sizeof seq_s) || sim_parse_uint(seq_s, UINT64_MAX, &seq) || seq == 0) {
+        send_error(s, 400, "seq は 1 以上の整数にしてください");
+        return;
+    }
+    clines = sim_xmalloc(4096 * sizeof *clines);
+    sim_mutex_lock(G.mu);
+    if (!G.b->write_watch_detail) {
+        sim_mutex_unlock(G.mu);
+        free(clines);
+        send_error(s, 400, "このバックエンドは書き換え詳細に対応していません");
+        return;
+    }
+    rc = G.b->write_watch_detail(G.b, seq, frames, 32, &nf, steps, 256, &ns, clines, 4096, &nc);
+    if (rc != 0) {
+        sim_mutex_unlock(G.mu);
+        free(clines);
+        send_error(s, 404, "指定された seq の書き換え履歴が見つかりません");
+        return;
+    }
+    if (nf > 32) nf = 32;
+    if (ns > 256) ns = 256;
+    if (nc > 4096) nc = 4096;
+    sim_buf_init(&b);
+    sim_buf_printf(&b, "{\"seq\":%llu,\"frames\":[", (unsigned long long)seq);
+    for (i = 0; i < nf; i++) {
+        if (i) sim_buf_addc(&b, ',');
+        sim_buf_printf(&b, "{\"fileId\":%d,\"line\":%u,\"pc\":%u,\"func\":",
+                       frames[i].file_id, frames[i].line, frames[i].pc);
+        sim_buf_json_str(&b, frames[i].func ? frames[i].func : "");
+        sim_buf_addc(&b, '}');
+    }
+    sim_buf_adds(&b, "],\"steps\":[");
+    for (i = 0; i < ns; i++) {
+        if (i) sim_buf_addc(&b, ',');
+        sim_buf_printf(&b, "{\"fileId\":%d,\"line\":%u,\"func\":", steps[i].file_id, steps[i].line);
+        sim_buf_json_str(&b, steps[i].func ? steps[i].func : "");
+        sim_buf_addc(&b, '}');
+    }
+    sim_buf_adds(&b, "],\"cycleLines\":[");
+    for (i = 0; i < nc; i++) {
+        if (i) sim_buf_addc(&b, ',');
+        sim_buf_printf(&b, "{\"fileId\":%d,\"line\":%u,\"func\":", clines[i].file_id, clines[i].line);
+        sim_buf_json_str(&b, clines[i].func ? clines[i].func : "");
+        sim_buf_addc(&b, '}');
+    }
+    sim_buf_adds(&b, "]}");
+    sim_mutex_unlock(G.mu);
+    free(clines);
+    send_json(s, 200, &b);
+    sim_buf_free(&b);
+}
+
+static void api_write_watch(sim_sock s, req_t *r)
+{
+    sim_buf b;
+    if (strcmp(r->method, "GET") == 0) {
+        char seq_s[32] = "";
+        uint64_t after_seq = 0;
+        if (query_param(r->query, "afterSeq", seq_s, sizeof seq_s) && seq_s[0])
+            sim_parse_uint(seq_s, UINT64_MAX, &after_seq);
+        sim_buf_init(&b);
+        sim_mutex_lock(G.mu);
+        json_write_watch(&b, after_seq);
+        sim_mutex_unlock(G.mu);
+        send_json(s, 200, &b);
+        sim_buf_free(&b);
+        return;
+    }
+    {
+        sj_value *doc = sj_parse(r->body ? r->body : "", r->body_len, NULL, 0);
+        const char *act, *nm;
+        char err[512];
+        if (!doc || doc->type != SJ_OBJ) { sj_free(doc); send_error(s, 400, "JSON が不正です"); return; }
+        act = sj_get_str(doc, "action", "");
+        nm = sj_get_str(doc, "name", "");
+        sim_mutex_lock(G.mu);
+        if (!G.b->write_watch_add || !G.b->write_watch_remove) {
+            sim_mutex_unlock(G.mu);
+            sj_free(doc);
+            send_error(s, 400, "このバックエンドは変数書き換え元の逆引きに対応していません");
+            return;
+        }
+        if (!strcmp(act, "add")) {
+            sim_ref *ref;
+            uint64_t addr = 0;
+            uint32_t sz = 0;
+            int i, dup = 0;
+            if (!nm[0]) { sim_mutex_unlock(G.mu); sj_free(doc); send_error(s, 400, "変数名を指定してください"); return; }
+            ref = sim_ref_parse(G.c, nm, err, sizeof err);
+            if (!ref) { sim_mutex_unlock(G.mu); sj_free(doc); send_error(s, 400, err); return; }
+            if (sim_ref_locate(G.c, ref, &addr, &sz, err, sizeof err)) {
+                sim_ref_free(ref); sim_mutex_unlock(G.mu); sj_free(doc); send_error(s, 400, err); return;
+            }
+            sim_ref_free(ref);
+            for (i = 0; i < G.nww; i++) if (!strcmp(G.ww_names[i], nm)) dup = 1;
+            if (!dup) {
+                if (G.b->write_watch_add(G.b, nm, addr, sz)) {
+                    sim_mutex_unlock(G.mu); sj_free(doc); send_error(s, 400, "書き換え監視を登録できません（上限超過または範囲外）"); return;
+                }
+                G.ww_names = sim_xrealloc(G.ww_names, (size_t)(G.nww + 1) * sizeof *G.ww_names);
+                G.ww_addrs = sim_xrealloc(G.ww_addrs, (size_t)(G.nww + 1) * sizeof *G.ww_addrs);
+                G.ww_sizes = sim_xrealloc(G.ww_sizes, (size_t)(G.nww + 1) * sizeof *G.ww_sizes);
+                G.ww_names[G.nww] = sim_xstrdup(nm);
+                G.ww_addrs[G.nww] = addr;
+                G.ww_sizes[G.nww] = sz;
+                G.nww++;
+            }
+        } else if (!strcmp(act, "remove")) {
+            int i;
+            for (i = 0; i < G.nww; i++) {
+                if (!strcmp(G.ww_names[i], nm)) {
+                    G.b->write_watch_remove(G.b, G.ww_addrs[i], G.ww_sizes[i]);
+                    free(G.ww_names[i]);
+                    for (; i + 1 < G.nww; i++) {
+                        G.ww_names[i] = G.ww_names[i + 1];
+                        G.ww_addrs[i] = G.ww_addrs[i + 1];
+                        G.ww_sizes[i] = G.ww_sizes[i + 1];
+                    }
+                    G.nww--;
+                    break;
+                }
+            }
+        } else if (!strcmp(act, "clear")) {
+            if (G.b->write_watch_clear) G.b->write_watch_clear(G.b);
+        } else {
+            sim_mutex_unlock(G.mu); sj_free(doc); send_error(s, 400, "action は add / remove / clear のいずれかにしてください"); return;
+        }
+        G.trace_ver++;
+        sim_buf_init(&b);
+        json_write_watch(&b, 0);
+        sim_mutex_unlock(G.mu);
+        sj_free(doc);
+        send_json(s, 200, &b);
+        sim_buf_free(&b);
+    }
+}
+
+static void api_triggers(sim_sock s, req_t *r)
+{
+    sim_buf b;
+    if (strcmp(r->method, "GET") == 0) {
+        sim_buf_init(&b);
+        sim_mutex_lock(G.mu);
+        json_triggers(&b);
+        sim_mutex_unlock(G.mu);
+        send_json(s, 200, &b);
+        sim_buf_free(&b);
+        return;
+    }
+    {
+        sj_value *doc = sj_parse(r->body ? r->body : "", r->body_len, NULL, 0);
+        sj_value *v, *arr, *el;
+        int en, is_or;
+        uint32_t post_steps;
+        trig_cond_t *list = NULL;
+        int nlist = 0, i;
+        char err[512];
+        if (!doc || doc->type != SJ_OBJ) { sj_free(doc); send_error(s, 400, "JSON が不正です"); return; }
+        sim_mutex_lock(G.mu);
+        en = G.trig_enabled;
+        is_or = G.trig_or;
+        post_steps = G.trig_post_steps;
+        if ((v = sj_get(doc, "enabled")) && v->type == SJ_BOOL) en = v->num ? 1 : 0;
+        if ((v = sj_get(doc, "mode")) && v->type == SJ_STR) {
+            if (!strcmp(v->str, "and")) is_or = 0;
+            else if (!strcmp(v->str, "or")) is_or = 1;
+            else { sim_mutex_unlock(G.mu); sj_free(doc); send_error(s, 400, "mode は and / or にしてください"); return; }
+        }
+        if ((v = sj_get(doc, "postSteps")) && v->type == SJ_NUM && v->num >= 0 && v->num <= 100000)
+            post_steps = (uint32_t)v->num;
+        arr = sj_get(doc, "conditions");
+        if (arr && arr->type == SJ_ARR) {
+            list = sim_xcalloc(arr->nchild ? arr->nchild : 1, sizeof *list);
+            for (el = arr->child; el; el = el->next) {
+                const char *nm = sj_get_str(el, "name", "");
+                const char *ops = sj_get_str(el, "op", "==");
+                double val = sj_get_num(el, "value", 0);
+                trig_op_t op;
+                sim_ref *ref;
+                if (!nm[0] || parse_trig_op(ops, &op) != 0) {
+                    for (i = 0; i < nlist; i++) { free(list[i].name); sim_ref_free(list[i].ref); }
+                    free(list);
+                    sim_mutex_unlock(G.mu);
+                    sj_free(doc);
+                    send_error(s, 400, "トリガ条件の name または op が不正です");
+                    return;
+                }
+                ref = sim_ref_parse(G.c, nm, err, sizeof err);
+                if (!ref) {
+                    for (i = 0; i < nlist; i++) { free(list[i].name); sim_ref_free(list[i].ref); }
+                    free(list);
+                    sim_mutex_unlock(G.mu);
+                    sj_free(doc);
+                    send_error(s, 400, err);
+                    return;
+                }
+                list[nlist].name = sim_xstrdup(nm);
+                list[nlist].ref = ref;
+                list[nlist].op = op;
+                list[nlist].value = val;
+                nlist++;
+            }
+            for (i = 0; i < G.ntrigs; i++) { free(G.trigs[i].name); sim_ref_free(G.trigs[i].ref); }
+            free(G.trigs);
+            G.trigs = list;
+            G.ntrigs = nlist;
+        }
+        G.trig_enabled = en;
+        G.trig_or = is_or;
+        G.trig_post_steps = post_steps;
+        G.trig_armed = 0;
+        G.trig_countdown = 0;
+        G.trig_fired = 0;
+        G.trig_fired_step = 0;
+        G.trig_summary[0] = 0;
+        state_changed();
+        sim_buf_init(&b);
+        json_triggers(&b);
+        sim_mutex_unlock(G.mu);
+        sj_free(doc);
+        send_json(s, 200, &b);
+        sim_buf_free(&b);
+    }
+}
+
+static void api_debug_breakpoints(sim_sock s)
+{
+    sim_buf b;
+    sim_buf_init(&b);
+    sim_mutex_lock(G.mu);
+    sim_buf_adds(&b, "{\"breakpoints\":");
+    json_breakpoints(&b);
+    sim_buf_adds(&b, ",\"debug\":");
+    json_debug_state(&b);
+    sim_buf_addc(&b, '}');
+    sim_mutex_unlock(G.mu);
+    send_json(s, 200, &b);
+    sim_buf_free(&b);
+}
+
+static void api_debug_breakpoint(sim_sock s, req_t *r)
+{
+    sj_value *doc, *vf, *vl, *ve;
+    int file_id, en, rc;
+    uint32_t line;
+    sim_buf b;
+    doc = sj_parse(r->body ? r->body : "", r->body_len, NULL, 0);
+    if (!doc || doc->type != SJ_OBJ) { sj_free(doc); send_error(s, 400, "JSON が不正です"); return; }
+    vf = sj_get(doc, "fileId");
+    vl = sj_get(doc, "line");
+    ve = sj_get(doc, "enabled");
+    if (!vf || vf->type != SJ_NUM || !vl || vl->type != SJ_NUM || vl->num < 1 || !ve || ve->type != SJ_BOOL) {
+        sj_free(doc);
+        send_error(s, 400, "fileId, line, enabled を正しく指定してください");
+        return;
+    }
+    file_id = (int)vf->num;
+    line = (uint32_t)vl->num;
+    en = ve->num ? 1 : 0;
+    sj_free(doc);
+    sim_mutex_lock(G.mu);
+    if (!G.b->bp_set || !G.b->bp_remove) {
+        sim_mutex_unlock(G.mu);
+        send_error(s, 400, "このバックエンドは行ブレークポイントに対応していません");
+        return;
+    }
+    rc = en ? G.b->bp_set(G.b, file_id, line) : G.b->bp_remove(G.b, file_id, line);
+    if (rc != 0) {
+        sim_mutex_unlock(G.mu);
+        send_error(s, 400, "指定した行には実行可能なコードがありません");
+        return;
+    }
+    G.trace_ver++;
+    sim_cond_broadcast(G.cv);
+    sim_buf_init(&b);
+    sim_buf_adds(&b, "{\"breakpoints\":");
+    json_breakpoints(&b);
+    sim_buf_adds(&b, ",\"debug\":");
+    json_debug_state(&b);
+    sim_buf_addc(&b, '}');
+    sim_mutex_unlock(G.mu);
+    send_json(s, 200, &b);
+    sim_buf_free(&b);
+}
+
+static void api_debug_action(sim_sock s, req_t *r)
+{
+    sj_value *doc;
+    const char *act_s;
+    int act = -2;
+    sim_buf b;
+    doc = sj_parse(r->body ? r->body : "", r->body_len, NULL, 0);
+    if (!doc || doc->type != SJ_OBJ) { sj_free(doc); send_error(s, 400, "JSON が不正です"); return; }
+    act_s = sj_get_str(doc, "action", "");
+    if (!strcmp(act_s, "continue")) act = SIM_DBG_RUN;
+    else if (!strcmp(act_s, "step_into")) act = SIM_DBG_STEP_INTO;
+    else if (!strcmp(act_s, "step_over")) act = SIM_DBG_STEP_OVER;
+    else if (!strcmp(act_s, "step_out")) act = SIM_DBG_STEP_OUT;
+    else if (!strcmp(act_s, "pause")) act = SIM_DBG_PAUSE;
+    sj_free(doc);
+    if (act == -2) { send_error(s, 400, "action は continue / step_into / step_over / step_out / pause のいずれかにしてください"); return; }
+    sim_mutex_lock(G.mu);
+    if (G.dbg_paused) {
+        if (act != SIM_DBG_PAUSE) {
+            G.dbg_next_action = act;
+            sim_cond_broadcast(G.cv);
+        }
+    } else if (act == SIM_DBG_PAUSE && G.b->dbg_request_pause) {
+        G.b->dbg_request_pause(G.b);
+        G.trace_ver++;
+        sim_cond_broadcast(G.cv);
+    }
+    sim_buf_init(&b);
+    sim_buf_adds(&b, "{\"ok\":true,\"debug\":");
+    json_debug_state(&b);
+    sim_buf_addc(&b, '}');
+    sim_mutex_unlock(G.mu);
+    send_json(s, 200, &b);
+    sim_buf_free(&b);
+}
+
+static void api_trace_state(sim_sock s, req_t *r)
+{
+    char seq_s[32] = "", last_s[16] = "";
+    uint64_t after_seq = 0, latest_seq = 0;
+    int only_last = 0;
+    sim_buf b;
+    sim_trace_hit *hits = NULL;
+    sim_trace_event *evs = NULL;
+    size_t nhits = 0, nevs = 0, i;
+    if (query_param(r->query, "afterSeq", seq_s, sizeof seq_s) && seq_s[0])
+        sim_parse_uint(seq_s, UINT64_MAX, &after_seq);
+    if (query_param(r->query, "onlyLast", last_s, sizeof last_s) && !strcmp(last_s, "1"))
+        only_last = 1;
+    sim_buf_init(&b);
+    sim_mutex_lock(G.mu);
+    if (G.b->trace_read_hits) {
+        size_t cnt = G.b->trace_read_hits(G.b, NULL, 0, only_last);
+        if (cnt > 0) {
+            if (cnt > 8192) cnt = 8192;
+            hits = sim_xmalloc(cnt * sizeof *hits);
+            nhits = G.b->trace_read_hits(G.b, hits, cnt, only_last);
+            if (nhits > cnt) nhits = cnt;
+        }
+    }
+    if (G.b->trace_read_events) {
+        size_t cap = 500;
+        evs = sim_xmalloc(cap * sizeof *evs);
+        nevs = G.b->trace_read_events(G.b, after_seq, evs, cap);
+        if (nevs > cap) nevs = cap;
+    }
+    sim_buf_printf(&b, "{\"enabled\":%s,\"step\":%llu,\"funcFilter\":",
+                   G.trace_enabled ? "true" : "false", (unsigned long long)G.step);
+    sim_buf_json_str(&b, G.trace_func_filter);
+    sim_buf_adds(&b, ",\"hits\":[");
+    for (i = 0; i < nhits; i++) {
+        if (i) sim_buf_addc(&b, ',');
+        sim_buf_printf(&b, "{\"fileId\":%d,\"line\":%u,\"hits\":%u,\"totalHits\":%u,\"lastCycle\":%u}",
+                       hits[i].file_id, hits[i].line, hits[i].hits, hits[i].total_hits, hits[i].last_cycle);
+    }
+    sim_buf_adds(&b, "],\"events\":[");
+    for (i = 0; i < nevs; i++) {
+        if (i) sim_buf_addc(&b, ',');
+        sim_buf_printf(&b, "{\"seq\":%llu,\"cycle\":%u,\"fileId\":%d,\"line\":%u,\"func\":",
+                       (unsigned long long)evs[i].seq, evs[i].cycle, evs[i].file_id, evs[i].line);
+        sim_buf_json_str(&b, evs[i].func ? evs[i].func : "");
+        sim_buf_addc(&b, '}');
+        if (evs[i].seq > latest_seq) latest_seq = evs[i].seq;
+    }
+    sim_buf_printf(&b, "],\"latestSeq\":%llu,\"debug\":", (unsigned long long)(latest_seq ? latest_seq : after_seq));
+    json_debug_state(&b);
+    sim_buf_adds(&b, ",\"breakpoints\":");
+    json_breakpoints(&b);
+    sim_buf_addc(&b, '}');
+    sim_mutex_unlock(G.mu);
+    free(hits);
+    free(evs);
+    send_json(s, 200, &b);
+    sim_buf_free(&b);
+}
+
 static void api_stream(sim_sock s)
 {
     const char *hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\n"
-                      "Cache-Control: no-store\r\nAccess-Control-Allow-Origin: *\r\nConnection: keep-alive\r\n\r\n";
-    uint64_t my_watch = (uint64_t)-1, my_state = (uint64_t)-1, my_values = (uint64_t)-1, my_epoch, cursor, last_state_sent = 0;
+                      "Cache-Control: no-store\r\nConnection: keep-alive\r\n\r\n";
+    uint64_t my_watch = (uint64_t)-1, my_state = (uint64_t)-1, my_values = (uint64_t)-1, my_trace = (uint64_t)-1, my_epoch, cursor, last_state_sent = 0;
     if (sim_send_all(s, hdr, strlen(hdr))) return;
     sim_mutex_lock(G.mu);
     my_epoch = G.epoch;
@@ -1901,6 +2902,14 @@ static void api_stream(sim_sock s)
             json_state(&b);
             sim_buf_adds(&b, "\n\n");
         }
+        if (G.trace_ver != my_trace) {
+            my_trace = G.trace_ver;
+            sim_buf_printf(&b, "event: trace\ndata: {\"ver\":%llu,\"step\":%llu,\"enabled\":%s,\"debug\":",
+                           (unsigned long long)my_trace, (unsigned long long)G.step,
+                           G.trace_enabled ? "true" : "false");
+            json_debug_state(&b);
+            sim_buf_adds(&b, "}\n\n");
+        }
         sim_mutex_unlock(G.mu);
         if (b.len && sim_send_all(s, b.p, b.len)) { sim_buf_free(&b); return; }
         sim_buf_free(&b);
@@ -1953,6 +2962,16 @@ static void handle_conn(void *arg)
     else if (!strcmp(r.method, "POST") && !strcmp(r.path, "/api/init")) api_init(s, &r);
     else if (strcmp(r.method, "POST") == 0 && strcmp(r.path, "/api/write") == 0) api_write(s, &r);
     else if (strcmp(r.method, "POST") == 0 && strcmp(r.path, "/api/load-csv") == 0) api_load_csv(s, &r);
+    else if (strcmp(r.method, "GET") == 0 && strcmp(r.path, "/api/source-files") == 0) api_source_files(s);
+    else if (strcmp(r.method, "GET") == 0 && strcmp(r.path, "/api/source") == 0) api_source(s, &r);
+    else if (strcmp(r.method, "POST") == 0 && strcmp(r.path, "/api/trace/config") == 0) api_trace_config(s, &r);
+    else if (strcmp(r.method, "GET") == 0 && strcmp(r.path, "/api/trace/state") == 0) api_trace_state(s, &r);
+    else if (strcmp(r.method, "GET") == 0 && strcmp(r.path, "/api/debug/breakpoints") == 0) api_debug_breakpoints(s);
+    else if (strcmp(r.method, "POST") == 0 && strcmp(r.path, "/api/debug/breakpoint") == 0) api_debug_breakpoint(s, &r);
+    else if (strcmp(r.method, "POST") == 0 && strcmp(r.path, "/api/debug/action") == 0) api_debug_action(s, &r);
+    else if ((!strcmp(r.method, "GET") || !strcmp(r.method, "POST")) && !strcmp(r.path, "/api/triggers")) api_triggers(s, &r);
+    else if ((!strcmp(r.method, "GET") || !strcmp(r.method, "POST")) && !strcmp(r.path, "/api/write-watch")) api_write_watch(s, &r);
+    else if (strcmp(r.method, "GET") == 0 && strcmp(r.path, "/api/write-watch/detail") == 0) api_write_watch_detail(s, &r);
     else if (strncmp(r.path, "/api/", 5) == 0) {
         char m[2200];
         snprintf(m, sizeof m, "%s %s はありません", r.method, r.path);
@@ -1973,6 +2992,8 @@ int sim_gui_run(sim_ctx *c, const sim_gui_opts *o)
     G.signals_path = o->signals_path ? o->signals_path : "sim_gui_signals.yaml";
     G.variants_path = o->variants_path ? o->variants_path : "sim_gui_variants.json";
     G.b = sim_ctx_backend(c);
+    G.dbg_next_action = -2;
+    if (G.b->dbg_set_pause_cb) G.b->dbg_set_pause_cb(G.b, gui_dbg_pause_cb, NULL);
     G.mu = sim_mutex_new();
     G.cv = sim_cond_new();
     G.period_ms = o->period_ms > 0 ? o->period_ms : 5;

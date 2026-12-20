@@ -1577,3 +1577,20 @@ int sim_ref_read_double(sim_ctx *c, const sim_ref *r, double *out)
     *out = n.is_float ? n.f : (n.is_signed ? (double)n.i : (double)n.u);
     return 0;
 }
+
+int sim_ref_locate(sim_ctx *c, const sim_ref *r, uint64_t *addr, uint32_t *size, char *err, size_t errlen)
+{
+    loc_t L;
+    if (!r || r->prefix == '$') {
+        snprintf(err, errlen, "この式はメモリ上の変数を指していません");
+        return -1;
+    }
+    if (eval_loc(c, r, r->nsteps, &L, err, sizeof err)) return -1;
+    if (L.kind != RB_MEM) {
+        snprintf(err, errlen, "引数や戻り値は書き換え監視の対象にできません");
+        return -1;
+    }
+    *addr = L.addr;
+    *size = (r->type && r->type->size) ? r->type->size : 1u;
+    return 0;
+}

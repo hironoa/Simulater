@@ -1,12 +1,13 @@
 // `/api/stream`（Server-Sent Events）の取り込み。
 
-import { parseState, type StateMessage } from "./api";
+import { parseState, type DebugState, type StateMessage } from "./api";
 
 export type { StateMessage } from "./api";
 
 export interface HelloMessage { periodMs?: number; func?: string; names: string[] }
 export interface SamplesMessage { step0: number; names: string[]; rows: (number | null)[][] }
 export interface ValuesMessage { step: number; names: string[]; values: (number | null)[] }
+export interface TraceMessage { ver: number; step: number; enabled: boolean; debug?: DebugState }
 
 export interface StreamHandlers {
   hello: (msg: HelloMessage) => void;
@@ -14,6 +15,7 @@ export interface StreamHandlers {
   state: (msg: StateMessage) => void;
   /** 監視変数の現在値（ステップは進まない。記録や波形には足さない） */
   values?: (msg: ValuesMessage) => void;
+  trace?: (msg: TraceMessage) => void;
   error?: (message: string) => void;
 }
 
@@ -64,6 +66,18 @@ export function dispatchStreamEvent(event: string, data: string, handlers: Strea
       handlers.state(parseState(msg) ?? {});
       return true;
     }
+    case "trace": {
+      if (typeof msg.ver !== "number" || typeof msg.step !== "number") return false;
+      const d = isObject(msg.debug) ? {
+        paused: Boolean(msg.debug.paused),
+        fileId: typeof msg.debug.fileId === "number" ? msg.debug.fileId : -1,
+        line: typeof msg.debug.line === "number" ? msg.debug.line : 0,
+        func: typeof msg.debug.func === "string" ? msg.debug.func : "",
+        reason: typeof msg.debug.reason === "string" ? msg.debug.reason : "",
+      } : undefined;
+      handlers.trace?.({ ver: msg.ver, step: msg.step, enabled: Boolean(msg.enabled), debug: d });
+      return true;
+    }
     default:
       return false;
   }
@@ -83,7 +97,7 @@ export function openStream(
   create: (url: string) => EventSourceLike = (u) => new EventSource(u) as unknown as EventSourceLike,
 ) {
   const es = create(url);
-  for (const type of ["hello", "samples", "state", "values"]) {
+  for (const type of ["hello", "samples", "state", "values", "trace"]) {
     es.addEventListener(type, (ev) => dispatchStreamEvent(type, String(ev.data), handlers));
   }
   es.onopen = () => handlers.open?.();

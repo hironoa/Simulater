@@ -3,7 +3,10 @@ import { AlertTriangle, ChevronDown, ChevronRight, PanelRightClose, PanelRightOp
 import { VariantsPanel } from "./VariantsPanel";
 import { InputPanel } from "./InputPanel";
 import { VariableMonitor } from "./VariableMonitor";
+import { TriggerPanel } from "./TriggerPanel";
+import { WriteWatchPanel } from "./WriteWatchPanel";
 import { cn } from "../../utils/helpers";
+import { useLiveStore } from "../../live/liveStore";
 import { useVariantsStore, variantWarning } from "../../live/variantsStore";
 
 function Section({ title, children, keepMounted = false, defaultOpen = true }: {
@@ -41,6 +44,17 @@ function VariantsTitle() {
   );
 }
 
+function TriggerTitle() {
+  const trig = useLiveStore((s) => s.sim.trigger);
+  return (
+    <>
+      条件トリガ
+      {trig?.fired && <span className="ml-1 px-1 rounded bg-amber-200 dark:bg-amber-800 text-amber-950 dark:text-amber-100 text-[10px]">成立 #{trig.firedStep}</span>}
+      {!trig?.fired && trig?.enabled && <span className="ml-1 px-1 rounded bg-emerald-200 dark:bg-emerald-800 text-emerald-950 dark:text-emerald-100 text-[10px]">ON</span>}
+    </>
+  );
+}
+
 /** ライブモードの右パネル（入力パネルと変数モニタ）。 */
 export function LivePanel() {
   const [open, setOpen] = useState(true);
@@ -55,6 +69,8 @@ export function LivePanel() {
       {(
         <div className="flex-1 overflow-auto" hidden={!open}>
           <Section title={<VariantsTitle />} keepMounted defaultOpen={false}><VariantsPanel /></Section>
+          <Section title={<TriggerTitle />} defaultOpen={false}><TriggerPanel /></Section>
+          <Section title="書換元逆引き" defaultOpen={false}><WriteWatchPanel /></Section>
           <Section title="入力パネル"><InputPanel /></Section>
           <Section title="変数モニタ"><VariableMonitor /></Section>
         </div>

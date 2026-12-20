@@ -1,8 +1,9 @@
 import { useSignalsPersistStore } from "../../store/signalsPersist";
 import { useEffect, useRef, useState } from "react";
 import { useShallow } from "zustand/react/shallow";
-import { Play, Pause, StepForward, RotateCcw, Download, Upload, AlertTriangle, PlugZap, Unplug } from "lucide-react";
+import { Play, Pause, StepForward, RotateCcw, Download, Upload, AlertTriangle, PlugZap, Unplug, Code2 } from "lucide-react";
 import { useLiveStore } from "../../live/liveStore";
+import { useTraceStore } from "../../live/traceStore";
 import { useVariantsStore, variantWarning } from "../../live/variantsStore";
 import { liveController } from "../../live/controller";
 import { cn } from "../../utils/helpers";
@@ -20,9 +21,11 @@ const field = "px-1.5 py-0.5 text-xs rounded border border-gray-300 dark:border-
 export function LiveBar() {
   const signalsError = useSignalsPersistStore(s => s.error);
   const live = liveController();
-  const { sim, connected, functions, windowSize, maxSamples } = useLiveStore(useShallow((s) => ({
-    sim: s.sim, connected: s.connected, functions: s.info?.functions ?? [], windowSize: s.windowSize, maxSamples: s.maxSamples,
+  const { sim, connected, functions, traceSupported, windowSize, maxSamples } = useLiveStore(useShallow((s) => ({
+    sim: s.sim, connected: s.connected, functions: s.info?.functions ?? [], traceSupported: Boolean(s.info?.traceSupported), windowSize: s.windowSize, maxSamples: s.maxSamples,
   })));
+  const traceOpen = useTraceStore((s) => s.panelOpen);
+  const traceEnabled = useTraceStore((s) => s.enabled);
   const variantAlert = useVariantsStore(variantWarning);
   const [steps, setSteps] = useState(1);
   const [period, setPeriod] = useState(String(sim.periodMs));
@@ -134,6 +137,15 @@ export function LiveBar() {
           <input type="number" min={1000} step={10000} className={cn(field, "w-24")} value={max}
             onChange={(e) => setMax(e.target.value)} onBlur={commitMax} onKeyDown={(e) => { if (e.key === "Enter") commitMax(); }} />点
         </label>
+        {traceSupported && (
+          <button
+            className={cn(btn, traceOpen && "bg-blue-50 dark:bg-blue-900/40 border-blue-400 text-blue-700 dark:text-blue-200 font-bold")}
+            onClick={() => useTraceStore.getState().setPanelOpen(!traceOpen, live.api)}
+            title="ソースコードのリアルタイムトレースパネルを開閉"
+          >
+            <Code2 size={14} /> ソース{traceEnabled ? " (ON)" : ""}
+          </button>
+        )}
         <button className={btn} onClick={() => live.exportCsv()} title="開始からの記録を WinAMS 形式の CSV で保存">
           <Download size={14} /> 記録を CSV 保存
         </button>

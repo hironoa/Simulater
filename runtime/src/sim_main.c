@@ -31,7 +31,8 @@ static void usage(void)
 {
     fprintf(stderr,
             "使い方:\n"
-            "  sim run --abs <X.abs> [--cfg sim.cfg] <テスト.csv>... [-o 出力フォルダ] [--expect-actual] [--fixed-time] [--quiet]\n"
+            "  sim run --abs <X.abs> [--cfg sim.cfg] <テスト.csv>... [-o 出力フォルダ] [--coverage 出力先] [--expect-actual] [--fixed-time] [--quiet]\n"
+            "  sim diff [--a-abs <A.abs>] [--a-cfg <A.cfg>] [--a-exec ...] [--b-abs <B.abs>] [--b-cfg <B.cfg>] [--b-exec ...] [--max-diffs N] <テスト.csv>...\n"
             "  sim gui --abs <X.abs> [--cfg sim.cfg] [--port 8765] [--period-ms 5] [--func 関数名] [--speed 1] [--no-browser] [--record-max N]\n"
             "  sim list --abs <X.abs> [--cfg sim.cfg] [--where] [文字列]\n"
             "  sim info --abs <X.abs> [--cfg sim.cfg] [--trace-startup] [--trace-head N] [--trace-tail N]\n"
@@ -114,21 +115,188 @@ static sim_ctx *open_ctx(void)
     }
 }
 
+typedef struct {
+    char *name;
+    uint64_t count;
+    double min_v, max_v;
+    double uniq[16];
+    int nuniq;
+    int uniq_overflow;
+} val_range_t;
+
+typedef struct {
+    val_range_t *a;
+    size_t n, cap;
+} val_ranges_t;
+
+static void val_ranges_free(val_ranges_t *vr)
+{
+    size_t i;
+    for (i = 0; i < vr->n; i++) free(vr->a[i].name);
+    free(vr->a);
+    memset(vr, 0, sizeof *vr);
+}
+
+static void on_cov_row_end(void *ctx, sim_ctx *c, const char *func, int row_index,
+                           sim_ref *const *out_refs, int nout)
+{
+    val_ranges_t *vr = ctx;
+    int k;
+    (void)func; (void)row_index;
+    for (k = 0; k < nout; k++) {
+        double v = 0;
+        const char *nm;
+        size_t i;
+        val_range_t *e = NULL;
+        int j, seen = 0;
+        if (!out_refs[k] || sim_ref_read_double(c, out_refs[k], &v) != 0) continue;
+        nm = sim_ref_text(out_refs[k]);
+        for (i = 0; i < vr->n; i++) {
+            if (!strcmp(vr->a[i].name, nm)) { e = &vr->a[i]; break; }
+        }
+        if (!e) {
+            if (vr->n == vr->cap) {
+                vr->cap = vr->cap ? vr->cap * 2 : 32;
+                vr->a = sim_xrealloc(vr->a, vr->cap * sizeof *vr->a);
+            }
+            e = &vr->a[vr->n++];
+            memset(e, 0, sizeof *e);
+            e->name = sim_xstrdup(nm);
+            e->min_v = e->max_v = v;
+        }
+        e->count++;
+        if (v < e->min_v) e->min_v = v;
+        if (v > e->max_v) e->max_v = v;
+        for (j = 0; j < e->nuniq; j++) if (e->uniq[j] == v) { seen = 1; break; }
+        if (!seen) {
+            if (e->nuniq < 16) e->uniq[e->nuniq++] = v;
+            else e->uniq_overflow = 1;
+        }
+    }
+}
+
+static int ends_with_ci_str(const char *s, const char *suf)
+{
+    size_t n = strlen(s), m = strlen(suf), i;
+    if (n < m) return 0;
+    for (i = 0; i < m; i++) {
+        char a = s[n - m + i], b = suf[i];
+        if (a >= 'A' && a <= 'Z') a = (char)(a - 'A' + 'a');
+        if (b >= 'A' && b <= 'Z') b = (char)(b - 'A' + 'a');
+        if (a != b) return 0;
+    }
+    return 1;
+}
+
+static void write_coverage_report(sim_backend *b, const val_ranges_t *vr, const char *path)
+{
+    sim_buf out;
+    sim_trace_hit *hits = NULL;
+    size_t total_lines = 0, hit_lines = 0, i;
+    int as_json = ends_with_ci_str(path, ".json");
+    sim_buf_init(&out);
+    if (b->trace_read_hits) {
+        total_lines = b->trace_read_hits(b, NULL, 0, -1);
+        if (total_lines > 0) {
+            hits = sim_xmalloc(total_lines * sizeof *hits);
+            total_lines = b->trace_read_hits(b, hits, total_lines, -1);
+            for (i = 0; i < total_lines; i++) if (hits[i].total_hits > 0) hit_lines++;
+        }
+    }
+    if (as_json) {
+        double pct = total_lines ? (double)hit_lines * 100.0 / (double)total_lines : 0.0;
+        sim_buf_printf(&out, "{\"c0\":{\"totalLines\":%zu,\"hitLines\":%zu,\"percent\":%.2f,\"unreached\":[",
+                       total_lines, hit_lines, pct);
+        {
+            int first = 1;
+            for (i = 0; i < total_lines; i++) {
+                const sim_src_file *sf;
+                if (hits[i].total_hits > 0) continue;
+                sf = b->src_file_at ? b->src_file_at(b, (size_t)hits[i].file_id) : NULL;
+                if (!first) sim_buf_addc(&out, ',');
+                first = 0;
+                sim_buf_adds(&out, "{\"file\":");
+                sim_buf_json_str(&out, sf && sf->name ? sf->name : "");
+                sim_buf_printf(&out, ",\"line\":%u,\"func\":", hits[i].line);
+                sim_buf_json_str(&out, hits[i].func ? hits[i].func : "");
+                sim_buf_addc(&out, '}');
+            }
+        }
+        sim_buf_adds(&out, "]},\"valueRanges\":[");
+        for (i = 0; i < vr->n; i++) {
+            int j;
+            if (i) sim_buf_addc(&out, ',');
+            sim_buf_adds(&out, "{\"name\":");
+            sim_buf_json_str(&out, vr->a[i].name);
+            sim_buf_printf(&out, ",\"count\":%llu,\"min\":", (unsigned long long)vr->a[i].count);
+            sim_buf_json_num(&out, vr->a[i].min_v);
+            sim_buf_adds(&out, ",\"max\":");
+            sim_buf_json_num(&out, vr->a[i].max_v);
+            sim_buf_adds(&out, ",\"unique\":[");
+            for (j = 0; j < vr->a[i].nuniq; j++) {
+                if (j) sim_buf_addc(&out, ',');
+                sim_buf_json_num(&out, vr->a[i].uniq[j]);
+            }
+            sim_buf_printf(&out, "],\"moreUnique\":%s}", vr->a[i].uniq_overflow ? "true" : "false");
+        }
+        sim_buf_adds(&out, "]}\n");
+    } else {
+        double pct = total_lines ? (double)hit_lines * 100.0 / (double)total_lines : 0.0;
+        sim_buf_printf(&out, "=== C0 行カバレッジ ===\n合計: %zu / %zu 行 (%.1f%%)\n\n", hit_lines, total_lines, pct);
+        if (total_lines > hit_lines) {
+            sim_buf_adds(&out, "未到達行:\n");
+            for (i = 0; i < total_lines; i++) {
+                const sim_src_file *sf;
+                if (hits[i].total_hits > 0) continue;
+                sf = b->src_file_at ? b->src_file_at(b, (size_t)hits[i].file_id) : NULL;
+                sim_buf_printf(&out, "  %s:%u (%s)\n", sf && sf->name ? sf->name : "?",
+                               hits[i].line, hits[i].func && hits[i].func[0] ? hits[i].func : "-");
+            }
+            sim_buf_addc(&out, '\n');
+        }
+        sim_buf_adds(&out, "=== 変数値域サマリ ===\n");
+        for (i = 0; i < vr->n; i++) {
+            int j;
+            sim_buf_printf(&out, "  %-32s 件数=%llu min=%g max=%g 出現値=[",
+                           vr->a[i].name, (unsigned long long)vr->a[i].count, vr->a[i].min_v, vr->a[i].max_v);
+            for (j = 0; j < vr->a[i].nuniq; j++) {
+                if (j) sim_buf_adds(&out, ", ");
+                sim_buf_printf(&out, "%g", vr->a[i].uniq[j]);
+            }
+            if (vr->a[i].uniq_overflow) sim_buf_adds(&out, ", ...");
+            sim_buf_adds(&out, "]\n");
+        }
+    }
+    if (sim_write_file(path, sim_buf_cstr(&out), out.len)) {
+        fprintf(stderr, "エラー: カバレッジレポート %s を書けません\n", path);
+    } else {
+        fprintf(stdout, "C0 行カバレッジ: %zu / %zu 行 (%.1f%%)、変数値域: %zu 件 -> %s\n",
+                hit_lines, total_lines, total_lines ? (double)hit_lines * 100.0 / (double)total_lines : 0.0,
+                vr->n, path);
+    }
+    free(hits);
+    sim_buf_free(&out);
+}
+
 static int cmd_run(int argc, char **argv)
 {
     sim_csv_opts o;
     sim_csv_stats st;
     const char **files;
+    const char *cov_path = NULL;
+    val_ranges_t vr;
     int nfiles = 0, i;
     sim_ctx *c;
     uint64_t t0;
     memset(&o, 0, sizeof o);
     memset(&st, 0, sizeof st);
+    memset(&vr, 0, sizeof vr);
     o.outdir = "result";
     files = calloc((size_t)argc + 1, sizeof *files);
     if (!files) return 2;
     for (i = 0; i < argc; i++) {
         if (strcmp(argv[i], "-o") == 0 && i + 1 < argc) o.outdir = argv[++i];
+        else if (strcmp(argv[i], "--coverage") == 0 && i + 1 < argc) cov_path = argv[++i];
         else if (strcmp(argv[i], "--expect-actual") == 0) o.expect_actual = 1;
         else if (strcmp(argv[i], "--fixed-time") == 0) o.fixed_time = 1;
         else if (strcmp(argv[i], "--quiet") == 0) { o.quiet = 1; g_open.quiet_xlate = 1; }
@@ -139,8 +307,22 @@ static int cmd_run(int argc, char **argv)
     o.inputs = files;
     o.ninputs = nfiles;
     if (sim_csv_check_outputs(&o)) { free(files); return 2; }
+    if (cov_path) g_open.enable_trace = 1;
     c = open_ctx();
     if (!c) { free(files); return 2; }
+    if (cov_path) {
+        sim_backend *b = sim_ctx_backend(c);
+        if (b->trace_configure) {
+            sim_trace_cfg tcfg;
+            memset(&tcfg, 0, sizeof tcfg);
+            tcfg.enabled = 1;
+            tcfg.max_events = 100;
+            tcfg.keep_on_reset = 1;
+            b->trace_configure(b, &tcfg);
+        }
+        o.on_row_end = on_cov_row_end;
+        o.on_row_ctx = &vr;
+    }
     t0 = sim_now_ns();
     for (i = 0; i < nfiles; i++) sim_csv_run_file(c, files[i], &o, &st);
     fprintf(stdout, "合計: 総数 %ld, OK %ld, NG %ld, NO Check %ld", st.total, st.ok, st.ng, st.nocheck);
@@ -149,6 +331,8 @@ static int cmd_run(int argc, char **argv)
     free(files);
     {
         sim_backend *b = sim_ctx_backend(c);
+        if (cov_path) write_coverage_report(b, &vr, cov_path);
+        val_ranges_free(&vr);
         if (b->exec_stats) {
             sim_exec_stats es;
             double sec = st.seconds;
@@ -218,6 +402,7 @@ static int cmd_gui(int argc, char **argv)
         else if (strcmp(argv[i], "--no-browser") == 0) o.open_browser = 0;
         else { fprintf(stderr, "エラー: 不明なオプション %s\n", argv[i]); usage(); return 2; }
     }
+    g_open.enable_trace = 1;
     c = open_ctx();
     if (!c) return 2;
     sim_cfg cfg;
@@ -328,6 +513,278 @@ static int cmd_info(int argc, char **argv)
     return 0;
 }
 
+/* ---- sim diff: 2 つの構成で全変数の「最初のズレ」を自動検出 ---- */
+
+typedef struct {
+    char *name;
+    char *file;
+    int is_float;
+    int is_signed;
+    uint32_t size;
+    uint64_t raw;
+} diff_var_snap_t;
+
+typedef struct {
+    char *func;
+    int row_index;
+    diff_var_snap_t *vars;
+    size_t nvars;
+} diff_row_snap_t;
+
+typedef struct {
+    diff_row_snap_t *rows;
+    size_t nrows, cap;
+    /* B 側比較用 */
+    int comparing;
+    size_t cur_row;
+    int max_diffs;
+    int first_diff_found;
+    size_t diff_rows;
+    size_t compared_vars;
+} diff_ctx_t;
+
+static int diff_var_eligible(const sim_type *t, int is_const)
+{
+    if (is_const || !t) return 0;
+    if (t->kind != SIM_T_INT && t->kind != SIM_T_UINT && t->kind != SIM_T_BOOL && t->kind != SIM_T_FLOAT) return 0;
+    return t->size >= 1 && t->size <= 8;
+}
+
+static int read_sym_raw(sim_backend *b, const sim_var *v, uint64_t *out)
+{
+    uint8_t buf[8] = {0};
+    char err[64];
+    uint32_t i, sz = v->type->size;
+    uint64_t val = 0;
+    if (b->read(b, v->addr, buf, sz, err, sizeof err)) return -1;
+    for (i = sz; i > 0; i--) val = (val << 8) | buf[i - 1];
+    *out = val;
+    return 0;
+}
+
+static void format_diff_val(const diff_var_snap_t *s, uint64_t raw, char *out, size_t cap)
+{
+    if (s->is_float) {
+        if (s->size == 4) {
+            uint32_t u = (uint32_t)raw;
+            float f;
+            memcpy(&f, &u, sizeof f);
+            snprintf(out, cap, "%g", (double)f);
+        } else {
+            double d;
+            memcpy(&d, &raw, sizeof d);
+            snprintf(out, cap, "%g", d);
+        }
+    } else if (s->is_signed) {
+        int bits = (int)(s->size * 8);
+        int64_t sv = (bits < 64 && (raw & (1ULL << (bits - 1))))
+                         ? (int64_t)(raw | (~0ULL << bits))
+                         : (int64_t)raw;
+        snprintf(out, cap, "%lld", (long long)sv);
+    } else {
+        snprintf(out, cap, "%llu", (unsigned long long)raw);
+    }
+}
+
+static void on_diff_row_a(void *ctx, sim_ctx *c, const char *func, int row_index,
+                          sim_ref *const *out_refs, int nout)
+{
+    diff_ctx_t *dc = ctx;
+    sim_backend *b = sim_ctx_backend(c);
+    size_t i, n = sim_ctx_sym_count(c), cnt = 0;
+    diff_row_snap_t *rs;
+    (void)out_refs; (void)nout;
+    if (dc->nrows == dc->cap) {
+        dc->cap = dc->cap ? dc->cap * 2 : 64;
+        dc->rows = sim_xrealloc(dc->rows, dc->cap * sizeof *dc->rows);
+    }
+    rs = &dc->rows[dc->nrows++];
+    memset(rs, 0, sizeof *rs);
+    rs->func = sim_xstrdup(func ? func : "");
+    rs->row_index = row_index;
+    rs->vars = sim_xcalloc(n ? n : 1, sizeof *rs->vars);
+    for (i = 0; i < n; i++) {
+        const sim_var *v = sim_ctx_sym_var(c, i);
+        const sim_type *t = sim_ctx_sym_type(c, i);
+        uint64_t raw = 0;
+        if (!v || !diff_var_eligible(t, sim_ctx_sym_const(c, i))) continue;
+        if (read_sym_raw(b, v, &raw)) continue;
+        rs->vars[cnt].name = sim_xstrdup(sim_ctx_sym_name(c, i));
+        rs->vars[cnt].file = sim_xstrdup(v->file ? v->file : "");
+        rs->vars[cnt].is_float = (t->kind == SIM_T_FLOAT);
+        rs->vars[cnt].is_signed = (t->kind == SIM_T_INT);
+        rs->vars[cnt].size = t->size;
+        rs->vars[cnt].raw = raw;
+        cnt++;
+    }
+    rs->nvars = cnt;
+}
+
+static void on_diff_row_b(void *ctx, sim_ctx *c, const char *func, int row_index,
+                          sim_ref *const *out_refs, int nout)
+{
+    diff_ctx_t *dc = ctx;
+    sim_backend *b = sim_ctx_backend(c);
+    size_t idx = dc->cur_row++, i, j, nb = sim_ctx_sym_count(c);
+    const diff_row_snap_t *ra;
+    int shown = 0, row_diffs = 0;
+    (void)out_refs; (void)nout;
+    if (idx >= dc->nrows) return;
+    ra = &dc->rows[idx];
+    for (i = 0; i < ra->nvars; i++) {
+        const diff_var_snap_t *va = &ra->vars[i];
+        for (j = 0; j < nb; j++) {
+            const sim_var *vb = sim_ctx_sym_var(c, j);
+            const sim_type *tb = sim_ctx_sym_type(c, j);
+            uint64_t raw_b = 0;
+            if (!vb || strcmp(sim_ctx_sym_name(c, j), va->name) != 0) continue;
+            if (!diff_var_eligible(tb, sim_ctx_sym_const(c, j))) break;
+            if (read_sym_raw(b, vb, &raw_b)) break;
+            dc->compared_vars++;
+            if (raw_b != va->raw) {
+                row_diffs++;
+                if (!dc->first_diff_found) {
+                    dc->first_diff_found = 1;
+                    fprintf(stdout, "最初のズレを検出: 実行 #%zu（関数 %s、ブロック内 %d 行目）\n",
+                            idx + 1, func && func[0] ? func : ra->func, row_index);
+                }
+                if (dc->diff_rows == 0 && shown < dc->max_diffs) {
+                    char sa[64], sb[64];
+                    format_diff_val(va, va->raw, sa, sizeof sa);
+                    format_diff_val(va, raw_b, sb, sizeof sb);
+                    fprintf(stdout, "  %-36s A=%-16s B=%-16s [%s]\n",
+                            va->name, sa, sb, va->file);
+                    shown++;
+                }
+            }
+            break;
+        }
+    }
+    if (row_diffs > 0) {
+        if (dc->diff_rows == 0 && row_diffs > shown)
+            fprintf(stdout, "  ...ほか %d 変数で差分\n", row_diffs - shown);
+        dc->diff_rows++;
+    }
+}
+
+static void diff_ctx_free(diff_ctx_t *dc)
+{
+    size_t i, j;
+    for (i = 0; i < dc->nrows; i++) {
+        free(dc->rows[i].func);
+        for (j = 0; j < dc->rows[i].nvars; j++) {
+            free(dc->rows[i].vars[j].name);
+            free(dc->rows[i].vars[j].file);
+        }
+        free(dc->rows[i].vars);
+    }
+    free(dc->rows);
+    memset(dc, 0, sizeof *dc);
+}
+
+static int cmd_diff(int argc, char **argv)
+{
+    sim_open_opts oa, ob;
+    const char **files;
+    int nfiles = 0, i, max_diffs = 20;
+    sim_csv_opts co;
+    sim_csv_stats sta, stb;
+    diff_ctx_t dc;
+    sim_ctx *ca, *cb;
+    memset(&oa, 0, sizeof oa);
+    memset(&ob, 0, sizeof ob);
+    memset(&co, 0, sizeof co);
+    memset(&sta, 0, sizeof sta);
+    memset(&stb, 0, sizeof stb);
+    memset(&dc, 0, sizeof dc);
+    oa.quiet_xlate = 1;
+    ob.quiet_xlate = 1;
+    files = calloc((size_t)argc + 1, sizeof *files);
+    if (!files) return 2;
+    for (i = 0; i < argc; i++) {
+        if (!strcmp(argv[i], "--a-abs") && i + 1 < argc) oa.abs_path = argv[++i];
+        else if (!strcmp(argv[i], "--a-cfg") && i + 1 < argc) oa.cfg_path = argv[++i];
+        else if (!strcmp(argv[i], "--a-exec") && i + 1 < argc) oa.exec = argv[++i];
+        else if (!strcmp(argv[i], "--b-abs") && i + 1 < argc) ob.abs_path = argv[++i];
+        else if (!strcmp(argv[i], "--b-cfg") && i + 1 < argc) ob.cfg_path = argv[++i];
+        else if (!strcmp(argv[i], "--b-exec") && i + 1 < argc) ob.exec = argv[++i];
+        else if (!strcmp(argv[i], "--max-diffs") && i + 1 < argc) {
+            uint64_t u;
+            i++;
+            if (sim_parse_uint(argv[i], 10000, &u) || u == 0) {
+                fprintf(stderr, "エラー: --max-diffs は 1〜10000 の整数にしてください\n");
+                free(files);
+                return 2;
+            }
+            max_diffs = (int)u;
+        } else if (argv[i][0] == '-' && argv[i][1]) {
+            fprintf(stderr, "エラー: 不明なオプション %s\n", argv[i]);
+            usage();
+            free(files);
+            return 2;
+        } else {
+            files[nfiles++] = argv[i];
+        }
+    }
+    if (nfiles == 0) {
+        fprintf(stderr, "エラー: 比較に使うテスト CSV を指定してください\n");
+        usage();
+        free(files);
+        return 2;
+    }
+    dc.max_diffs = max_diffs;
+    co.quiet = 1;
+    co.no_write = 1;
+    co.inputs = files;
+    co.ninputs = nfiles;
+
+    /* 構成 A を実行して各行の全変数スナップショットを採取 */
+    g_open = oa;
+    ca = open_ctx();
+    if (!ca) { free(files); return 2; }
+    co.on_row_end = on_diff_row_a;
+    co.on_row_ctx = &dc;
+    for (i = 0; i < nfiles; i++) sim_csv_run_file(ca, files[i], &co, &sta);
+    {
+        sim_backend *ba = sim_ctx_backend(ca);
+        sim_ctx_free(ca);
+        ba->close(ba);
+    }
+    if (sta.errors) {
+        fprintf(stderr, "エラー: 構成 A の実行で %d 件のエラーが起きました\n", sta.errors);
+        diff_ctx_free(&dc);
+        free(files);
+        return 2;
+    }
+
+    /* 構成 B を実行して各行の全変数を構成 A と比較 */
+    g_open = ob;
+    cb = open_ctx();
+    if (!cb) { diff_ctx_free(&dc); free(files); return 2; }
+    co.on_row_end = on_diff_row_b;
+    co.on_row_ctx = &dc;
+    for (i = 0; i < nfiles; i++) sim_csv_run_file(cb, files[i], &co, &stb);
+    {
+        sim_backend *bb = sim_ctx_backend(cb);
+        sim_ctx_free(cb);
+        bb->close(bb);
+    }
+    free(files);
+    if (stb.errors) {
+        fprintf(stderr, "エラー: 構成 B の実行で %d 件のエラーが起きました\n", stb.errors);
+        diff_ctx_free(&dc);
+        return 2;
+    }
+    if (!dc.first_diff_found) {
+        fprintf(stdout, "差分なし（全 %zu 実行行・延べ %zu 変数が完全一致）\n", dc.nrows, dc.compared_vars);
+        diff_ctx_free(&dc);
+        return 0;
+    }
+    fprintf(stdout, "差分あり: 全 %zu 実行行のうち %zu 行で変数の食い違いを検出しました\n", dc.nrows, dc.diff_rows);
+    diff_ctx_free(&dc);
+    return 1;
+}
+
 int main(int argc, char **argv)
 {
     sim_console_utf8();
@@ -349,6 +806,7 @@ int main(int argc, char **argv)
         if (strcmp(argv[1], "list") == 0) return cmd_list(n, argv + 2);
         if (strcmp(argv[1], "info") == 0) return cmd_info(n, argv + 2);
         if (strcmp(argv[1], "xlate") == 0) return cmd_xlate(n, argv + 2);
+        if (strcmp(argv[1], "diff") == 0) return cmd_diff(n, argv + 2);
     }
     if (strcmp(argv[1], "--version") == 0 || strcmp(argv[1], "version") == 0) {
         printf("sim %s\n", SIM_VERSION);

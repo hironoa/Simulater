@@ -615,6 +615,13 @@ static size_t run_block(sim_ctx *c, const char *path, line_t *ls, size_t n, size
         }
         if (failed) { sim_buf_free(&row); copy_line(out, L); continue; }
         b_total++;
+        if (o->on_row_end) {
+            const sim_func *cur_fn = sim_ctx_func(c);
+            sim_ref **orefs = nout > 0 ? sim_xmalloc((size_t)nout * sizeof *orefs) : NULL;
+            for (k = 0; k < nout; k++) orefs[k] = cols[nin + k].ref;
+            o->on_row_end(o->on_row_ctx, c, cur_fn ? cur_fn->name : "", (int)b_total, orefs, nout);
+            free(orefs);
+        }
         if (judged_ng) { b_ng++; sim_buf_adds(&row, ",NG"); }
         else if (judged_ok) { b_ok++; sim_buf_adds(&row, ",OK"); }
         else { b_nc++; sim_buf_adds(&row, ",NO Check"); }
@@ -740,6 +747,12 @@ int sim_csv_run_file(sim_ctx *c, const char *path, const sim_csv_opts *o, sim_cs
     for (i = 0; i < n;) {
         if (is_mod(&ls[i])) i = run_block(c, path, ls, n, i, &out, o, st, &ng_shown);
         else copy_line(&out, &ls[i++]);
+    }
+    if (o->no_write) {
+        free_lines(ls, n);
+        free(data);
+        sim_buf_free(&out);
+        return 0;
     }
     if (sim_mkdir_p(o->outdir)) {
         fprintf(stderr, "エラー: 出力フォルダ %s を作れません\n", o->outdir);
