@@ -734,6 +734,57 @@ static void free_diff_row(diff_row_snap_t *rs)
     rs->nvars = 0;
 }
 
+static int64_t diff_snap_signed(const diff_var_snap_t *s)
+{
+    int bits = s->bit_width ? (int)s->bit_width : (int)(s->size * 8);
+    if (bits < 64 && (s->raw & (1ULL << (bits - 1))))
+        return (int64_t)(s->raw | (~0ULL << bits));
+    return (int64_t)s->raw;
+}
+
+static double diff_snap_double(const diff_var_snap_t *s)
+{
+    if (s->is_float) {
+        if (s->size == 4) {
+            uint32_t u = (uint32_t)s->raw;
+            float f;
+            memcpy(&f, &u, sizeof f);
+            return (double)f;
+        } else {
+            double d;
+            memcpy(&d, &s->raw, sizeof d);
+            return d;
+        }
+    }
+    if (s->is_signed) return (double)diff_snap_signed(s);
+    return (double)s->raw;
+}
+
+static int diff_snap_equal(const diff_var_snap_t *va, const diff_var_snap_t *vb)
+{
+    if (va->text_val && vb->text_val)
+        return strcmp(va->text_val, vb->text_val) == 0;
+    if (va->is_ptr && vb->is_ptr && va->size != vb->size)
+        /* 異なるアドレス幅間（LMF vs native）では NULL / 非 NULL の一致で比較 */
+        return ((va->raw == 0) == (vb->raw == 0));
+    if (va->is_float || vb->is_float) {
+        double da = diff_snap_double(va), db = diff_snap_double(vb);
+        if (da != da && db != db) return 1; /* NaN 同士は一致 */
+        return da == db;
+    }
+    if (va->is_signed && vb->is_signed)
+        return diff_snap_signed(va) == diff_snap_signed(vb);
+    if (!va->is_signed && !vb->is_signed)
+        return va->raw == vb->raw;
+    if (va->is_signed) {
+        int64_t sa = diff_snap_signed(va);
+        return sa >= 0 && (uint64_t)sa == vb->raw;
+    } else {
+        int64_t sb = diff_snap_signed(vb);
+        return sb >= 0 && va->raw == (uint64_t)sb;
+    }
+}
+
 static void format_diff_val(const diff_var_snap_t *s, uint64_t raw, char *out, size_t cap)
 {
     if (s->is_float) {
@@ -829,13 +880,7 @@ static void on_diff_row_b(void *ctx, sim_ctx *c, const char *func, int row_index
         {
             int is_diff;
             dc->compared_vars++;
-            if (va->text_val && vb->text_val)
-                is_diff = strcmp(va->text_val, vb->text_val) != 0;
-            else if (va->is_ptr && vb->is_ptr && va->size != vb->size)
-                /* 異なるアドレス幅間（LMF vs native）では NULL / 非 NULL の一致で比較 */
-                is_diff = ((va->raw == 0) != (vb->raw == 0));
-            else
-                is_diff = (vb->raw != va->raw);
+            is_diff = !diff_snap_equal(va, vb);
             if (is_diff) {
                 row_diffs++;
                 if (!dc->first_diff_found) {

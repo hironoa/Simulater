@@ -1471,6 +1471,25 @@ static void reresolve_locked(void)
         G.inits[n++] = G.inits[i];
     }
     G.ninits = n;
+    for (i = n = 0; i < G.ntrigs; i++) {
+        sim_ref *r = sim_ref_parse(G.c, G.trigs[i].name, err, sizeof err);
+        if (r && sim_ref_prefix(r) == '$') {
+            snprintf(err, sizeof err, "'%s' はトリガ条件として読み取れません", G.trigs[i].name);
+            sim_ref_free(r);
+            r = NULL;
+        }
+        if (!r) {
+            add_dropped(G.trigs[i].name, "trigger", err);
+            free(G.trigs[i].name);
+            sim_ref_free(G.trigs[i].ref);
+            continue;
+        }
+        sim_ref_free(G.trigs[i].ref);
+        G.trigs[i].ref = r;
+        G.trigs[i].has_prev = 0;
+        G.trigs[n++] = G.trigs[i];
+    }
+    G.ntrigs = n;
     G.watch_ver++;
     state_changed();
     values_changed();
@@ -2293,9 +2312,11 @@ static void api_trace_config(sim_sock s, req_t *r)
         G.trace_max_events = (size_t)v->num;
     if ((v = sj_get(doc, "clear")) && v->type == SJ_BOOL && v->num) do_clear = 1;
     if (!G.trace_max_events) G.trace_max_events = 2000;
+    memset(&cfg, 0, sizeof cfg);
     cfg.enabled = G.trace_enabled;
     cfg.func_filter = G.trace_func_filter;
     cfg.max_events = G.trace_max_events;
+    cfg.keep_on_reset = 0;
     G.b->trace_configure(G.b, &cfg);
     if (do_clear && G.b->trace_clear) G.b->trace_clear(G.b);
     G.trace_ver++;

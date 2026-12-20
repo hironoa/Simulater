@@ -364,6 +364,83 @@ static int parse_store_inst(const char *op, const char *end, uint32_t *size_out,
     return 1;
 }
 
+/* カンマで区切られた引数 1 つを括弧ネストを考慮して切り出す */
+static const char *split_ir_arg(const char *p, const char *end, const char **arg_s, const char **arg_e)
+{
+    int depth = 0;
+    while (p < end && (*p == ' ' || *p == '\t')) p++;
+    *arg_s = p;
+    while (p < end) {
+        if (*p == '(' || *p == '[' || *p == '{') depth++;
+        else if (*p == ')' || *p == ']' || *p == '}') {
+            if (depth == 0) break;
+            depth--;
+        } else if (*p == ',' && depth == 0) break;
+        p++;
+    }
+    *arg_e = p;
+    while (*arg_e > *arg_s && ((*arg_e)[-1] == ' ' || (*arg_e)[-1] == '\t')) (*arg_e)--;
+    return (p < end && *p == ',') ? p + 1 : p;
+}
+
+/* call void @llvm.memcpy.* / @llvm.memmove.* / @llvm.memset.* から dst と len を抽出 */
+static int parse_mem_intrinsic(const char *op, const char *le,
+                               char *dst_out, size_t dst_cap,
+                               char *len_out, size_t len_cap,
+                               int *len_is_i64)
+{
+    const char *p = op, *paren, *a1s, *a1e, *a2s, *a2e, *a3s, *a3e, *q;
+    size_t n;
+    if (!contains_sub(op, le, "@llvm.memcpy.") &&
+        !contains_sub(op, le, "@llvm.memmove.") &&
+        !contains_sub(op, le, "@llvm.memset.")) return 0;
+    while (p < le && *p != '@') p++;
+    if (p >= le) return 0;
+    paren = p;
+    while (paren < le && *paren != '(') paren++;
+    if (paren >= le) return 0;
+    p = split_ir_arg(paren + 1, le, &a1s, &a1e);
+    p = split_ir_arg(p, le, &a2s, &a2e);
+    (void)a2s; (void)a2e;
+    p = split_ir_arg(p, le, &a3s, &a3e);
+    if (a1e - a1s < 4 || memcmp(a1s, "ptr", 3) != 0) return 0;
+    q = a1e;
+    {
+        int depth = 0;
+        while (q > a1s) {
+            char c = q[-1];
+            if (c == ')' || c == ']' || c == '}') depth++;
+            else if (c == '(' || c == '[' || c == '{') depth--;
+            else if ((c == ' ' || c == '\t') && depth == 0) break;
+            q--;
+        }
+        if (q > a1s && *q == '(') {
+            const char *k = q;
+            while (k > a1s && (k[-1] == ' ' || k[-1] == '\t')) k--;
+            while (k > a1s && k[-1] != ' ' && k[-1] != '\t') k--;
+            q = k;
+        }
+    }
+    n = (size_t)(a1e - q);
+    if (!n || n >= dst_cap) return 0;
+    memcpy(dst_out, q, n);
+    dst_out[n] = 0;
+    *len_is_i64 = 0;
+    if (a3e - a3s > 4 && memcmp(a3s, "i64 ", 4) == 0) { *len_is_i64 = 1; q = a3s + 4; }
+    else if (a3e - a3s > 4 && memcmp(a3s, "i32 ", 4) == 0) { q = a3s + 4; }
+    else return 0;
+    while (q < a3e && (*q == ' ' || *q == '\t')) q++;
+    while (q < a3e && *q != '%' && !(*q >= '0' && *q <= '9') && *q != '-') {
+        while (q < a3e && *q != ' ' && *q != '\t') q++;
+        while (q < a3e && (*q == ' ' || *q == '\t')) q++;
+    }
+    n = (size_t)(a3e - q);
+    if (!n || n >= len_cap) return 0;
+    memcpy(len_out, q, n);
+    len_out[n] = 0;
+    return 1;
+}
+
 int native_trace_instrument(const char *text, size_t len, uint32_t unit_tag,
                             sim_buf *out, native_trace_map *map)
 {
@@ -372,6 +449,7 @@ int native_trace_instrument(const char *text, size_t len, uint32_t unit_tag,
     int in_func = 0, in_entry = 0, entered = 0;
     int last_lid = -1;
     int any_inserted = 0;
+    unsigned int mlen_seq = 0;
 
     memset(&md, 0, sizeof md);
     parse_metadata(text, len, &md);
@@ -434,8 +512,8 @@ int native_trace_instrument(const char *text, size_t len, uint32_t unit_tag,
             int is_dbg_intrin = contains_sub(op, le, "@llvm.dbg.") || contains_sub(op, le, "@llvm.lifetime.");
             int cur_lid = last_lid;
             uint32_t st_sz = 0;
-            char st_dst[256];
-            int is_store = 0;
+            char st_dst[256], m_len[128], m_len32[128];
+            int is_store = 0, is_memintrin = 0, m_is64 = 0;
 
             /* entry ブロック先頭の alloca 群が終わった直後に enter を差し込む */
             if (!entered && !is_phi && !(in_entry && is_alloca)) {
@@ -464,6 +542,17 @@ int native_trace_instrument(const char *text, size_t len, uint32_t unit_tag,
                     sim_buf_printf(out, "  call void @__sim_trace_store_pre(ptr %s, i32 %u, i32 %u, i32 %d)\n",
                                    st_dst, st_sz, (unsigned)unit_tag, cur_lid);
                     any_inserted = 1;
+                } else if (entered && parse_mem_intrinsic(op, le, st_dst, sizeof st_dst, m_len, sizeof m_len, &m_is64)) {
+                    is_memintrin = 1;
+                    if (m_is64 && m_len[0] == '%') {
+                        snprintf(m_len32, sizeof m_len32, "%%__sim_mlen.%u", ++mlen_seq);
+                        sim_buf_printf(out, "  %s = trunc i64 %s to i32\n", m_len32, m_len);
+                    } else {
+                        snprintf(m_len32, sizeof m_len32, "%s", m_len);
+                    }
+                    sim_buf_printf(out, "  call void @__sim_trace_store_pre(ptr %s, i32 %s, i32 %u, i32 %d)\n",
+                                   st_dst, m_len32, (unsigned)unit_tag, cur_lid);
+                    any_inserted = 1;
                 }
             }
 
@@ -478,6 +567,9 @@ int native_trace_instrument(const char *text, size_t len, uint32_t unit_tag,
             if (is_store) {
                 sim_buf_printf(out, "  call void @__sim_trace_store_post(ptr %s, i32 %u, i32 %u, i32 %d)\n",
                                st_dst, st_sz, (unsigned)unit_tag, cur_lid);
+            } else if (is_memintrin) {
+                sim_buf_printf(out, "  call void @__sim_trace_store_post(ptr %s, i32 %s, i32 %u, i32 %d)\n",
+                               st_dst, m_len32, (unsigned)unit_tag, cur_lid);
             }
             p = nl ? nl + 1 : end;
             continue;
