@@ -146,7 +146,7 @@ typedef struct {
     size_t nline_bps;
     sim_dbg_pause_cb dbg_cb;
     void *dbg_ctx;
-    int dbg_mode;               /* SIM_DBG_* */
+    volatile int dbg_mode;      /* SIM_DBG_* */
     uint32_t dbg_step_sp;
     int32_t dbg_step_lid;
     int32_t dbg_last_lid;
@@ -735,6 +735,11 @@ static int run_to(be_t *z, uint32_t stop_at, uint64_t limit, const char *what, c
             snprintf(err, errlen, "%s: %s 命令で止まりました（%s）。sim.cfg の %s = ignore で読み飛ばせます", what,
                      r == RL78_STOP_HALT ? "HALT" : "STOP", wh, r == RL78_STOP_HALT ? "halt" : "stop");
             return -1;
+        case RL78_STOP_REQUEST:
+            if (z->dbg_cb && z->dbg_mode == SIM_DBG_PAUSE) continue;
+            where(z, pc, wh, sizeof wh);
+            snprintf(err, errlen, "%s: 実行が止まりました（%s、%s）", what, rl78_stop_reason_name(r), wh);
+            return -1;
         default:
             where(z, pc, wh, sizeof wh);
             snprintf(err, errlen, "%s: 実行が止まりました（%s、%s）", what, rl78_stop_reason_name(r), wh);
@@ -1130,6 +1135,7 @@ static void b_dbg_request_pause(sim_backend *b)
 {
     be_t *z = b->impl;
     z->dbg_mode = SIM_DBG_PAUSE;
+    if (z->cpu) rl78_request_stop(z->cpu);
 }
 
 static uint64_t peek_u64_le(rl78_cpu *cpu, uint32_t addr, uint32_t size)

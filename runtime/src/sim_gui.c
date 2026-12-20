@@ -2793,6 +2793,8 @@ static void api_debug_action(sim_sock s, req_t *r)
     else if (!strcmp(act_s, "pause")) act = SIM_DBG_PAUSE;
     sj_free(doc);
     if (act == -2) { send_error(s, 400, "action は continue / step_into / step_over / step_out / pause のいずれかにしてください"); return; }
+    /* 長いループ実行中でも sim_loop が G.mu を解放して行停止に入れるよう、ロック前に停止要求を通知する */
+    if (act == SIM_DBG_PAUSE && G.b->dbg_request_pause) G.b->dbg_request_pause(G.b);
     sim_mutex_lock(G.mu);
     if (G.dbg_paused) {
         if (act != SIM_DBG_PAUSE) {

@@ -287,7 +287,7 @@ typedef struct {
     int32_t trace_last_lid;
     sim_dbg_pause_cb dbg_cb;
     void *dbg_ctx;
-    int dbg_mode;
+    volatile int dbg_mode;
     int dbg_step_depth;
     int32_t dbg_step_lid, dbg_last_lid;
     /* 変数書き換え元の逆引き */
