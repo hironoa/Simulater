@@ -408,10 +408,11 @@ static void eval_triggers_locked(void)
 static void do_step_locked(void)
 {
     char err[1024];
-    char **in = sim_xcalloc((size_t)G.nin_cols + 1, sizeof *in);
+    int in_cap = G.nin_cols;
+    char **in = sim_xcalloc((size_t)in_cap + 1, sizeof *in);
     int i, nin = 0;
     if (apply_inputs_locked(in, &nin)) {
-        for (i = 0; i < G.nin_cols; i++) free(in[i]);
+        for (i = 0; i < in_cap; i++) free(in[i]);
         free(in);
         return;
     }
@@ -420,7 +421,7 @@ static void do_step_locked(void)
     if (sim_ctx_func(G.c) && sim_ctx_call(G.c, err, sizeof err)) {
         if (G.dbg_aborted) {
             G.dbg_aborted = 0;
-            for (i = 0; i < G.nin_cols; i++) free(in[i]);
+            for (i = 0; i < in_cap; i++) free(in[i]);
             free(in);
             return;
         }
@@ -434,7 +435,7 @@ static void do_step_locked(void)
         if (G.trace_enabled) G.trace_ver++;
         state_changed();
         values_changed();   /* 入力と関数の途中までの実行でメモリが変わっている */
-        for (i = 0; i < G.nin_cols; i++) free(in[i]);
+        for (i = 0; i < in_cap; i++) free(in[i]);
         free(in);
         return;
     }
@@ -442,7 +443,7 @@ static void do_step_locked(void)
     if (G.trace_enabled || G.nww > 0) G.trace_ver++;
     rec_push(G.step, in, nin);
     eval_triggers_locked();
-    for (i = 0; i < G.nin_cols; i++) free(in[i]);
+    for (i = 0; i < in_cap; i++) free(in[i]);
     free(in);
     if (G.play_active && G.play_pos >= G.play.nrows) {
         G.play_active = 0;
