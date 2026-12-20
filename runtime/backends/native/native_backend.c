@@ -3475,11 +3475,20 @@ static void host_leave(int depth)
 static void host_local(const void *addr, unsigned int size, unsigned int flags, const char *name, int depth)
 {
     nat *z = g_clear_nat;
-    int d, c;
+    int d, c, i;
     if (!z || !addr || !name || !size || size > 8) return;
     if (depth < 1 || depth > NAT_WW_STACK_CAP) return;
     d = depth - 1;
     c = z->lv_counts[d];
+    /* ループ内の宣言などで同じ変数が再登録された場合は既存エントリを更新する */
+    for (i = 0; i < c; i++) {
+        if (z->lv_frames[d][i].addr == addr && strcmp(z->lv_frames[d][i].name, name) == 0) {
+            z->lv_frames[d][i].size = size;
+            z->lv_frames[d][i].flags = flags;
+            z->lv_frames[d][i].name = name;
+            return;
+        }
+    }
     if (c >= 32) return;
     z->lv_frames[d][c].addr = addr;
     z->lv_frames[d][c].size = size;

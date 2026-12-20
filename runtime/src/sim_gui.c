@@ -2847,10 +2847,21 @@ static void api_locals(sim_sock s)
             snprintf(txt, sizeof txt, "%.6g", dval);
             hex[0] = 0;
         } else if (locs[i].is_signed) {
-            int64_t sv = (int64_t)locs[i].raw;
+            uint64_t mask = locs[i].size >= 8 ? UINT64_MAX : ((1ULL << (locs[i].size * 8)) - 1ULL);
+            uint64_t uval = locs[i].raw & mask;
+            int64_t sv;
+            if (locs[i].size == 1) sv = (int8_t)uval;
+            else if (locs[i].size == 2) sv = (int16_t)uval;
+            else if (locs[i].size == 4) sv = (int32_t)uval;
+            else if (locs[i].size < 8 && locs[i].size > 0) {
+                uint64_t sign_bit = 1ULL << (locs[i].size * 8 - 1);
+                sv = (int64_t)((uval ^ sign_bit) - sign_bit);
+            } else {
+                sv = (int64_t)uval;
+            }
             dval = (double)sv;
             snprintf(txt, sizeof txt, "%lld", (long long)sv);
-            snprintf(hex, sizeof hex, "0x%llX", (unsigned long long)(locs[i].raw & (locs[i].size >= 8 ? UINT64_MAX : ((1ULL << (locs[i].size * 8)) - 1ULL))));
+            snprintf(hex, sizeof hex, "0x%llX", (unsigned long long)uval);
         } else {
             dval = (double)locs[i].raw;
             snprintf(txt, sizeof txt, "%llu", (unsigned long long)locs[i].raw);
