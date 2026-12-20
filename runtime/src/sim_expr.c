@@ -209,6 +209,14 @@ void sim_ctx_definition_const(sim_ctx *c, const char *name, int readonly)
     if (slot<c->nvars && c->var_def && c->var_def[slot]) c->var_def[slot]->var.is_const=readonly;
 }
 const sim_var *sim_ctx_sym_var(sim_ctx *c, size_t i) { return i < c->nvars ? c->vars[i] : NULL; }
+int sim_ctx_sym_bits(sim_ctx *c, size_t i, int *bit_offset, unsigned *bit_size)
+{
+    if (!c || !c->var_def || i >= c->nvars || !c->var_def[i]) return 0;
+    if (c->var_def[i]->bit_offset < 0 || !c->var_def[i]->bit_size) return 0;
+    if (bit_offset) *bit_offset = c->var_def[i]->bit_offset;
+    if (bit_size) *bit_size = c->var_def[i]->bit_size;
+    return 1;
+}
 static const sim_type *named_type(const sim_type *t,const char *name,const sim_type **path,unsigned depth)
 {
     const sim_type *found;

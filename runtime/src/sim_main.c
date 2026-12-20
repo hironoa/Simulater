@@ -692,7 +692,19 @@ static void collect_diff_row(sim_ctx *c, diff_row_snap_t *rs, sim_ref *const *ou
     for (i = 0; i < n; i++) {
         const sim_var *v = sim_ctx_sym_var(c, i);
         const sim_type *t = sim_ctx_sym_type(c, i);
+        int bit_off = -1;
+        unsigned bit_sz = 0;
         if (!v || !t) continue;
+        if (sim_ctx_sym_bits(c, i, &bit_off, &bit_sz)) {
+            uint64_t raw = 0;
+            if (!sim_ctx_sym_const(c, i) && !t->is_const && bit_sz <= 64 &&
+                read_bitfield_raw(b, v->addr, bit_off, bit_sz, &raw) == 0) {
+                push_diff_snap(&arr, &cnt, &cap, sim_ctx_sym_name(c, i), v->file ? v->file : "",
+                               0, t->kind == SIM_T_INT, 0,
+                               (bit_sz + 7u) / 8u, (uint8_t)bit_sz, raw);
+            }
+            continue;
+        }
         collect_diff_type(b, sim_ctx_sym_name(c, i), v->file ? v->file : "",
                           v->addr, t, sim_ctx_sym_const(c, i), 0, &arr, &cnt, &cap);
     }

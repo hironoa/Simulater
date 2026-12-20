@@ -39,6 +39,8 @@ unsigned sim_ctx_sym_line(sim_ctx *c, size_t i);
 void sim_ctx_definition_const(sim_ctx *c, const char *name, int readonly);
 void sim_ctx_refresh_symbols(sim_ctx *c);
 const sim_var *sim_ctx_sym_var(sim_ctx *c, size_t i);
+/* トップレベルのビット定義（var = FLAG : u8.0 @ 0x... 等）なら 1 を返し bit_offset/bit_size を設定 */
+int sim_ctx_sym_bits(sim_ctx *c, size_t i, int *bit_offset, unsigned *bit_size);
 const sim_type *sim_ctx_named_type(sim_ctx *c, const char *name);
 void sim_ctx_set_definition_info(sim_ctx *c, const char *info);
 void sim_ctx_print_definition_info(sim_ctx *c, FILE *out);
