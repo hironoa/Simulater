@@ -18,7 +18,7 @@
 
 | 項目 | 内容 |
 | --- | --- |
-| ビルド元 | `0940421`（PR #82。RL78/LMF および `exec = native` の自動ローカル変数・引数読み出し、`GET /api/locals`・スコープ対応 `POST /api/peek`、ソーストレースの変数値インライン＆ホバー表示、書換元逆引きの `SymbolSearch` 化と波形クリック双方向連動、パネルのドラッグリサイズ、左ガター圧縮、および全レビュー修正を含む） |
+| ビルド元 | `127de35`（PR #82。RL78/LMF および `exec = native` の自動ローカル変数・引数読み出し、`GET /api/locals`・スコープ対応 `POST /api/peek`、ソーストレースの変数値インライン＆ホバー表示、書換元逆引きの `SymbolSearch` 化と波形クリック双方向連動、パネルのドラッグリサイズ、左ガター圧縮、および全レビュー修正を含む） |
 | ビルドした日 | 2026-12-21 |
 | ビルド方法 | `sim.exe` は CI（GitHub Actions の `windows` ジョブ、MinGW-Builds の gcc、`build.bat` の `CC=gcc`）の成果物 `sim-windows-x64` の一番上のもの。テキストのファイルは、成果物と改行コード以外が同じであることを確かめて、リポジトリのソースの写し（LF）を置いた。`sim_gui.html` は Mac の `npm run build`（`gui/dist/sim_gui.html`）の写し |
 | 依存する DLL | Windows 標準のものだけ（KERNEL32、SHELL32、WS2_32、UCRT）。MinGW の DLL は要らない |
