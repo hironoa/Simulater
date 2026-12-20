@@ -340,7 +340,11 @@ export function SourceTracePanel() {
       return;
     }
     if (fileIdentifiers.length === 0) return;
-    const scopeFile = currentSource?.name ? baseFileName(currentSource.name) : undefined;
+    const scopeFile = currentSource?.path
+      ? currentSource.path.replace(/\\/g, "/")
+      : currentSource?.name
+        ? baseFileName(currentSource.name)
+        : undefined;
     const funcNames: string[] = [];
     if (pausedFuncRange && debug.func && currentSource && !currentSource.error) {
       const funcSeen = new Set<string>();
