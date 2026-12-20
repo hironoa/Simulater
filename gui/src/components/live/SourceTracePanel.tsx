@@ -19,6 +19,16 @@ const C_KEYWORDS = new Set([
 
 const IDENT_RE = /\b[A-Za-z_][A-Za-z0-9_]*\b/g;
 
+/** 識別子の直前（空白を除く）が '.' または '->' なら構造体/共用体のメンバアクセスとみなす */
+function isMemberAccess(code: string, matchIndex: number): boolean {
+  let i = matchIndex - 1;
+  while (i >= 0 && (code[i] === " " || code[i] === "\t")) i--;
+  if (i < 0) return false;
+  if (code[i] === ".") return true;
+  if (code[i] === ">" && i > 0 && code[i - 1] === "-") return true;
+  return false;
+}
+
 function stripLineComment(line: string): string {
   const idx = line.indexOf("//");
   const s = idx >= 0 ? line.slice(0, idx) : line;
@@ -295,10 +305,11 @@ export function SourceTracePanel() {
     const seen = new Set<string>();
     for (const line of currentSource.lines) {
       const code = stripLineComment(line);
-      const matches = code.match(IDENT_RE);
-      if (!matches) continue;
-      for (const id of matches) {
-        if (C_KEYWORDS.has(id)) continue;
+      const re = new RegExp(IDENT_RE.source, "g");
+      let m: RegExpExecArray | null;
+      while ((m = re.exec(code)) !== null) {
+        const id = m[0];
+        if (C_KEYWORDS.has(id) || isMemberAccess(code, m.index)) continue;
         seen.add(id);
         if (seen.size >= 512) break;
       }
@@ -328,10 +339,12 @@ export function SourceTracePanel() {
       for (let ln = pausedFuncRange[0]; ln <= pausedFuncRange[1]; ln++) {
         const line = currentSource.lines[ln - 1];
         if (!line) continue;
-        const matches = stripLineComment(line).match(IDENT_RE);
-        if (!matches) continue;
-        for (const id of matches) {
-          if (C_KEYWORDS.has(id) || funcSeen.has(id)) continue;
+        const code = stripLineComment(line);
+        const re = new RegExp(IDENT_RE.source, "g");
+        let m: RegExpExecArray | null;
+        while ((m = re.exec(code)) !== null) {
+          const id = m[0];
+          if (C_KEYWORDS.has(id) || funcSeen.has(id) || isMemberAccess(code, m.index)) continue;
           funcSeen.add(id);
           funcNames.push(`${debug.func}@${id}`);
         }
@@ -537,6 +550,7 @@ export function SourceTracePanel() {
     let m: RegExpExecArray | null;
     while ((m = re.exec(codePart)) !== null) {
       const tok = m[0];
+      if (isMemberAccess(codePart, m.index)) continue;
       const badge = lineScoped?.get(tok) ?? varMap.get(tok);
       if (!badge) continue;
       if (m.index > last) parts.push(codePart.slice(last, m.index));
