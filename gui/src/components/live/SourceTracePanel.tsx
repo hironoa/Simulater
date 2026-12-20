@@ -236,7 +236,7 @@ export function SourceTracePanel() {
 
   const currentSource = selectedFileId !== null ? sources[selectedFileId] : undefined;
 
-  // 表示中ソースに含まれる一意な C 識別子（最大 128 件）
+  // 表示中ソースに含まれる一意な C 識別子（最大 512 件、チャンク分割して /api/peek 照会）
   const fileIdentifiers = useMemo(() => {
     if (!currentSource || currentSource.error) return [];
     const seen = new Set<string>();
@@ -247,9 +247,9 @@ export function SourceTracePanel() {
       for (const id of matches) {
         if (C_KEYWORDS.has(id)) continue;
         seen.add(id);
-        if (seen.size >= 128) break;
+        if (seen.size >= 512) break;
       }
-      if (seen.size >= 128) break;
+      if (seen.size >= 512) break;
     }
     return Array.from(seen);
   }, [currentSource]);
@@ -261,12 +261,15 @@ export function SourceTracePanel() {
   }, [debug.paused, debug.fileId, debug.line, selectedFileId, currentSource]);
 
   // 一時停止・ブレーク停止・ステップ変化時に /api/peek を取得
-  // - ファイル全体の識別子は file スコープのみ（グローバル/SFR/ファイル内 static）
-  // - 停止中関数内の識別子は "func@name" として関数内 static も併せて照会し、別関数へ漏らさない
+  // - 連続実行再開時は古い停止時 peek キャッシュを無効化し、最新の監視値 (liveValues) を隠さない
+  // - 停止中関数内の識別子 (func@name) を先頭に優先配置し、128 件超でもチャンク分割して照会
   useEffect(() => {
-    if (!showValues || fileIdentifiers.length === 0) return;
-    if (simRunning && !debug.paused) return;
-    const names: string[] = [...fileIdentifiers];
+    if (!showValues || (simRunning && !debug.paused)) {
+      useTraceStore.getState().clearPeek();
+      return;
+    }
+    if (fileIdentifiers.length === 0) return;
+    const funcNames: string[] = [];
     if (pausedFuncRange && debug.func && currentSource && !currentSource.error) {
       const funcSeen = new Set<string>();
       for (let ln = pausedFuncRange[0]; ln <= pausedFuncRange[1]; ln++) {
@@ -277,10 +280,11 @@ export function SourceTracePanel() {
         for (const id of matches) {
           if (C_KEYWORDS.has(id) || funcSeen.has(id)) continue;
           funcSeen.add(id);
-          if (names.length < 128) names.push(`${debug.func}@${id}`);
+          funcNames.push(`${debug.func}@${id}`);
         }
       }
     }
+    const names = [...funcNames, ...fileIdentifiers];
     const scope = {
       file: currentSource?.name ? baseFileName(currentSource.name) : undefined,
     };
