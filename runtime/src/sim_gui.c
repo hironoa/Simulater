@@ -2265,8 +2265,8 @@ static void api_source(sim_sock s, req_t *r)
         return;
     }
     text = sim_read_file(path, &len);
-    free(path);
     if (!text) {
+        free(path);
         free(name);
         send_error(s, 404, "ソースファイルを読めません");
         return;
@@ -2279,6 +2279,8 @@ static void api_source(sim_sock s, req_t *r)
         sim_buf_init(&b);
         sim_buf_printf(&b, "{\"id\":%u,\"name\":", (unsigned)id);
         sim_buf_json_str(&b, name);
+        sim_buf_adds(&b, ",\"path\":");
+        sim_buf_json_str(&b, path);
         sim_buf_adds(&b, ",\"encoding\":");
         sim_buf_json_str(&b, enc);
         sim_buf_adds(&b, ",\"content\":");
@@ -2286,6 +2288,7 @@ static void api_source(sim_sock s, req_t *r)
         sim_buf_addc(&b, '}');
         free(ut);
     }
+    free(path);
     free(name);
     send_json(s, 200, &b);
     sim_buf_free(&b);
@@ -2816,6 +2819,201 @@ static void api_debug_action(sim_sock s, req_t *r)
     sim_buf_free(&b);
 }
 
+static void api_locals(sim_sock s)
+{
+    sim_buf b;
+    sim_local_val locs[64];
+    size_t n = 0, i;
+    int supported = 0, paused = 0;
+    char func[256] = "";
+    sim_mutex_lock(G.mu);
+    supported = (G.b->read_locals != NULL);
+    paused = G.dbg_paused ? 1 : 0;
+    if (paused) snprintf(func, sizeof func, "%s", G.dbg_func);
+    if (paused && G.b->read_locals) {
+        n = G.b->read_locals(G.b, locs, 64);
+        if (n > 64) n = 64;
+    }
+    sim_mutex_unlock(G.mu);
+
+    sim_buf_init(&b);
+    sim_buf_printf(&b, "{\"supported\":%s,\"paused\":%s,\"func\":",
+                   supported ? "true" : "false", paused ? "true" : "false");
+    sim_buf_json_str(&b, func);
+    sim_buf_adds(&b, ",\"locals\":[");
+    for (i = 0; i < n; i++) {
+        char txt[64], hex[32];
+        double dval;
+        if (i) sim_buf_addc(&b, ',');
+        if (locs[i].is_float) {
+            dval = locs[i].value;
+            snprintf(txt, sizeof txt, "%.6g", dval);
+            hex[0] = 0;
+        } else if (locs[i].is_signed) {
+            uint64_t mask = locs[i].size >= 8 ? UINT64_MAX : ((1ULL << (locs[i].size * 8)) - 1ULL);
+            uint64_t uval = locs[i].raw & mask;
+            int64_t sv;
+            if (locs[i].size == 1) sv = (int8_t)uval;
+            else if (locs[i].size == 2) sv = (int16_t)uval;
+            else if (locs[i].size == 4) sv = (int32_t)uval;
+            else if (locs[i].size < 8 && locs[i].size > 0) {
+                uint64_t sign_bit = 1ULL << (locs[i].size * 8 - 1);
+                sv = (int64_t)((uval ^ sign_bit) - sign_bit);
+            } else {
+                sv = (int64_t)uval;
+            }
+            dval = (double)sv;
+            snprintf(txt, sizeof txt, "%lld", (long long)sv);
+            snprintf(hex, sizeof hex, "0x%llX", (unsigned long long)uval);
+        } else {
+            dval = (double)locs[i].raw;
+            snprintf(txt, sizeof txt, "%llu", (unsigned long long)locs[i].raw);
+            snprintf(hex, sizeof hex, "0x%llX", (unsigned long long)locs[i].raw);
+        }
+        sim_buf_adds(&b, "{\"name\":");
+        sim_buf_json_str(&b, locs[i].name ? locs[i].name : "");
+        sim_buf_adds(&b, ",\"type\":");
+        sim_buf_json_str(&b, locs[i].type_name ? locs[i].type_name : "");
+        sim_buf_printf(&b, ",\"isParam\":%s,\"isFloat\":%s,\"isSigned\":%s,\"size\":%u,\"value\":",
+                       locs[i].is_param ? "true" : "false",
+                       locs[i].is_float ? "true" : "false",
+                       locs[i].is_signed ? "true" : "false",
+                       (unsigned)locs[i].size);
+        sim_buf_json_num(&b, dval);
+        sim_buf_adds(&b, ",\"text\":");
+        sim_buf_json_str(&b, txt);
+        sim_buf_adds(&b, ",\"hex\":");
+        sim_buf_json_str(&b, hex);
+        sim_buf_addc(&b, '}');
+    }
+    sim_buf_adds(&b, "]}");
+    send_json(s, 200, &b);
+    sim_buf_free(&b);
+}
+
+static int src_path_eq(const char *a, const char *b)
+{
+    if (!a || !b) return 0;
+    while (*a && *b) {
+        char ca = *a == '\\' ? '/' : *a;
+        char cb = *b == '\\' ? '/' : *b;
+#ifdef _WIN32
+        ca = (char)tolower((unsigned char)ca);
+        cb = (char)tolower((unsigned char)cb);
+#endif
+        if (ca != cb) return 0;
+        a++;
+        b++;
+    }
+    return *a == 0 && *b == 0;
+}
+
+/* 実ファイルパス (sf->path) に対応するデバッグ情報上の所属パス (sf->name) を返す */
+static const char *map_src_path_to_sym_file(const char *path)
+{
+    size_t i, n;
+    if (!path || !path[0] || !G.b || !G.b->src_file_count || !G.b->src_file_at) return NULL;
+    n = G.b->src_file_count(G.b);
+    for (i = 0; i < n; i++) {
+        const sim_src_file *sf = G.b->src_file_at(G.b, i);
+        if (!sf || !sf->path || !sf->path[0] || !sf->name || !sf->name[0]) continue;
+        if (src_path_eq(sf->path, path) && !src_path_eq(sf->name, path)) return sf->name;
+    }
+    return NULL;
+}
+
+static void api_peek(sim_sock s, req_t *r)
+{
+    sj_value *doc, *arr, *el;
+    const char *scope_file, *scope_func, *mapped_scope_file;
+    sim_buf b;
+    int first = 1, count = 0;
+    doc = sj_parse(r->body ? r->body : "", r->body_len, NULL, 0);
+    if (!doc || doc->type != SJ_OBJ) { sj_free(doc); send_error(s, 400, "JSON が不正です"); return; }
+    arr = sj_get(doc, "names");
+    if (!arr || arr->type != SJ_ARR) { sj_free(doc); send_error(s, 400, "names 配列を指定してください"); return; }
+    scope_file = sj_get_str(doc, "file", "");
+    scope_func = sj_get_str(doc, "func", "");
+    sim_buf_init(&b);
+    sim_mutex_lock(G.mu);
+    mapped_scope_file = scope_file[0] ? map_src_path_to_sym_file(scope_file) : NULL;
+    sim_buf_printf(&b, "{\"step\":%llu,\"values\":{", (unsigned long long)G.step);
+    for (el = arr->child; el && count < 128; el = el->next) {
+        const char *nm;
+        char err[256], tn[256], cand[512];
+        sim_ref *ref = NULL;
+        const sim_type *t;
+        double v = 0;
+        if (el->type != SJ_STR || !el->str || !el->str[0] || strlen(el->str) > 256) continue;
+        nm = el->str;
+        count++;
+        /* スコープ優先順: 関数内 static (file/func@name -> func@name) -> ファイル内 static (file/name) -> 無修飾 (グローバル/SFR)
+         * 実ファイルパス (sf->path) で見つからない場合は、対応するデバッグ情報上の所属パス (sf->name) にもフォールバックする。 */
+        if (!strchr(nm, '@') && !strchr(nm, '/')) {
+            if (scope_func[0]) {
+                if (scope_file[0] && snprintf(cand, sizeof cand, "%s/%s@%s", scope_file, scope_func, nm) < (int)sizeof cand) {
+                    ref = sim_ref_parse_symbol(G.c, cand, err, sizeof err);
+                }
+                if (!ref && mapped_scope_file &&
+                    snprintf(cand, sizeof cand, "%s/%s@%s", mapped_scope_file, scope_func, nm) < (int)sizeof cand) {
+                    ref = sim_ref_parse_symbol(G.c, cand, err, sizeof err);
+                }
+                if (!ref && snprintf(cand, sizeof cand, "%s@%s", scope_func, nm) < (int)sizeof cand) {
+                    ref = sim_ref_parse_symbol(G.c, cand, err, sizeof err);
+                }
+            }
+            if (!ref && scope_file[0] && snprintf(cand, sizeof cand, "%s/%s", scope_file, nm) < (int)sizeof cand) {
+                ref = sim_ref_parse_symbol(G.c, cand, err, sizeof err);
+            }
+            if (!ref && mapped_scope_file && snprintf(cand, sizeof cand, "%s/%s", mapped_scope_file, nm) < (int)sizeof cand) {
+                ref = sim_ref_parse_symbol(G.c, cand, err, sizeof err);
+            }
+        }
+        if (!ref) ref = sim_ref_parse_symbol(G.c, nm, err, sizeof err);
+        if (!ref) {
+            const char *slash = strrchr(nm, '/');
+            if (slash && slash > nm && slash[1]) {
+                size_t plen = (size_t)(slash - nm);
+                if (plen < sizeof cand) {
+                    char pbuf[512];
+                    const char *mapped;
+                    memcpy(pbuf, nm, plen);
+                    pbuf[plen] = 0;
+                    mapped = map_src_path_to_sym_file(pbuf);
+                    if (mapped && snprintf(cand, sizeof cand, "%s/%s", mapped, slash + 1) < (int)sizeof cand) {
+                        ref = sim_ref_parse_symbol(G.c, cand, err, sizeof err);
+                    }
+                }
+            }
+        }
+        if (!ref) continue;
+        if (sim_ref_prefix(ref) != 0 || !scalar_t(sim_ref_type(ref))) {
+            sim_ref_free(ref);
+            continue;
+        }
+        if (sim_ref_read_double(G.c, ref, &v) != 0) {
+            sim_ref_free(ref);
+            continue;
+        }
+        t = sim_ref_type(ref);
+        sim_type_display(t, tn, sizeof tn);
+        if (!first) sim_buf_addc(&b, ',');
+        first = 0;
+        sim_buf_json_str(&b, nm);
+        sim_buf_adds(&b, ":{\"value\":");
+        sim_buf_json_num(&b, v);
+        sim_buf_adds(&b, ",\"type\":");
+        sim_buf_json_str(&b, tn);
+        sim_buf_addc(&b, '}');
+        sim_ref_free(ref);
+    }
+    sim_buf_adds(&b, "}}");
+    sim_mutex_unlock(G.mu);
+    sj_free(doc);
+    send_json(s, 200, &b);
+    sim_buf_free(&b);
+}
+
 static void api_trace_state(sim_sock s, req_t *r)
 {
     char seq_s[32] = "", last_s[16] = "";
@@ -3005,6 +3203,8 @@ static void handle_conn(void *arg)
     else if ((!strcmp(r.method, "GET") || !strcmp(r.method, "POST")) && !strcmp(r.path, "/api/triggers")) api_triggers(s, &r);
     else if ((!strcmp(r.method, "GET") || !strcmp(r.method, "POST")) && !strcmp(r.path, "/api/write-watch")) api_write_watch(s, &r);
     else if (strcmp(r.method, "GET") == 0 && strcmp(r.path, "/api/write-watch/detail") == 0) api_write_watch_detail(s, &r);
+    else if (strcmp(r.method, "GET") == 0 && strcmp(r.path, "/api/locals") == 0) api_locals(s);
+    else if (strcmp(r.method, "POST") == 0 && strcmp(r.path, "/api/peek") == 0) api_peek(s, &r);
     else if (strncmp(r.path, "/api/", 5) == 0) {
         char m[2200];
         snprintf(m, sizeof m, "%s %s はありません", r.method, r.path);

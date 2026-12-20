@@ -207,6 +207,7 @@ export interface SourceFilesResult {
 export interface SourceContentResult {
   id: number;
   name: string;
+  path?: string;
   encoding?: string;
   content: string;
 }
@@ -269,6 +270,35 @@ export interface TraceStateResult {
   latestSeq: number;
   debug?: DebugState;
   breakpoints?: BreakpointLoc[];
+}
+
+export interface LocalVarValue {
+  name: string;
+  type: string;
+  isParam: boolean;
+  isFloat: boolean;
+  isSigned: boolean;
+  size: number;
+  value: number;
+  text: string;
+  hex: string;
+}
+
+export interface LocalsResult {
+  supported: boolean;
+  paused: boolean;
+  func: string;
+  locals: LocalVarValue[];
+}
+
+export interface PeekValue {
+  value: number;
+  type: string;
+}
+
+export interface PeekResult {
+  step: number;
+  values: Record<string, PeekValue>;
 }
 
 export type SymbolKind = "int" | "uint" | "float" | "ptr" | "struct" | "array";
@@ -415,6 +445,9 @@ export function createApi(base = "", fetchImpl: FetchLike = (input, init) => fet
     getWriteWatchDetail: (seq: number) => json<WriteWatchDetailResult>(`/api/write-watch/detail?seq=${seq}`),
     postWriteWatch: (req: { action: "add" | "remove" | "clear"; name?: string }) =>
       post<WriteWatchResult>("/api/write-watch", req),
+    locals: () => json<LocalsResult>("/api/locals"),
+    peek: (names: string[], scope?: { file?: string; func?: string }) =>
+      post<PeekResult>("/api/peek", { names, ...(scope?.file ? { file: scope.file } : {}), ...(scope?.func ? { func: scope.func } : {}) }),
   };
 }
 

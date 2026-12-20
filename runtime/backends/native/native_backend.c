@@ -263,6 +263,7 @@ typedef struct {
     uint64_t ww_post_slot;       /* DLL の __sim_host_write_post の番地 */
     uint64_t ww_enter_slot;      /* DLL の __sim_host_enter の番地 */
     uint64_t ww_leave_slot;      /* DLL の __sim_host_leave の番地 */
+    uint64_t lv_host_slot;       /* DLL の __sim_host_local の番地 */
     volatile uint64_t clear_calls, clear_vars;
     volatile int clear_warned_args, clear_warned_nolayout;
     /* リアルタイムソースコードトレース・ブレークポイント */
@@ -303,6 +304,18 @@ typedef struct {
     size_t ww_path_head, ww_path_count;
     int32_t ww_path_last_lid;
     uint8_t *ww_cycle_seen;
+    /* 実行中フレームの自動ローカル変数（ブレーク停止中読み出し用） */
+    struct {
+        const void *addr;
+        uint32_t size;
+        uint32_t flags;
+        const char *name;
+        uint32_t min_line;
+        uint32_t max_line;
+    } lv_frames[NAT_WW_STACK_CAP][32];
+    int lv_counts[NAT_WW_STACK_CAP];
+    int lv_cur_depth;
+    uint32_t lv_cur_line;
 } nat;
 
 /* ---- 小物 ---- */
@@ -2950,6 +2963,7 @@ static int read_dwarf(nat *z, char *err, size_t errlen)
                 else if (!strcmp(name, "__sim_host_write_post")) z->ww_post_slot = loaded + rva;
                 else if (!strcmp(name, "__sim_host_enter")) z->ww_enter_slot = loaded + rva;
                 else if (!strcmp(name, "__sim_host_leave")) z->ww_leave_slot = loaded + rva;
+                else if (!strcmp(name, "__sim_host_local")) z->lv_host_slot = loaded + rva;
             }
         }
         i += 1 + aux;
@@ -3413,6 +3427,7 @@ static void host_trace_line(unsigned int unit_tag, int local_id, int depth)
             st.line = sl->line;
             st.func = sl->func ? sl->func : "";
             st.reason = reason;
+            z->lv_cur_line = sl->line;
             /* ブレーク停止中はタイムアウト監視を一時停止 */
             g_in_call = 0;
             g_deadline = 0;
@@ -3445,17 +3460,102 @@ static uint64_t nat_read_u64_le(uint64_t addr, uint32_t size)
 static void host_enter(int depth)
 {
     nat *z = g_clear_nat;
-    (void)depth;
-    if (!z || z->ww_depth >= NAT_WW_STACK_CAP) return;
-    z->ww_stack_lids[z->ww_depth++] = z->ww_path_last_lid;
+    if (!z) return;
+    z->lv_cur_depth = depth;
+    if (depth >= 1 && depth <= NAT_WW_STACK_CAP) z->lv_counts[depth - 1] = 0;
+    if (z->ww_depth < NAT_WW_STACK_CAP)
+        z->ww_stack_lids[z->ww_depth++] = z->ww_path_last_lid;
 }
 
 static void host_leave(int depth)
 {
     nat *z = g_clear_nat;
-    (void)depth;
-    if (!z || !z->ww_depth) return;
-    z->ww_depth--;
+    if (!z) return;
+    if (depth >= 1 && depth <= NAT_WW_STACK_CAP) z->lv_counts[depth - 1] = 0;
+    z->lv_cur_depth = depth > 0 ? depth - 1 : 0;
+    if (z->ww_depth) z->ww_depth--;
+}
+
+static void host_local(const void *addr, unsigned int size, unsigned int flags, const char *name,
+                       unsigned int min_line, unsigned int max_line, int depth)
+{
+    nat *z = g_clear_nat;
+    int d, c, i;
+    if (!z || !addr || !name || !size || size > 8) return;
+    if (depth < 1 || depth > NAT_WW_STACK_CAP) return;
+    d = depth - 1;
+    c = z->lv_counts[d];
+    /* ループ内の宣言などで同じ変数が再登録された場合は既存エントリを更新する */
+    for (i = 0; i < c; i++) {
+        if (z->lv_frames[d][i].addr == addr && strcmp(z->lv_frames[d][i].name, name) == 0) {
+            z->lv_frames[d][i].size = size;
+            z->lv_frames[d][i].flags = flags;
+            z->lv_frames[d][i].name = name;
+            z->lv_frames[d][i].min_line = min_line;
+            z->lv_frames[d][i].max_line = max_line;
+            return;
+        }
+    }
+    if (c >= 32) return;
+    z->lv_frames[d][c].addr = addr;
+    z->lv_frames[d][c].size = size;
+    z->lv_frames[d][c].flags = flags;
+    z->lv_frames[d][c].name = name;
+    z->lv_frames[d][c].min_line = min_line;
+    z->lv_frames[d][c].max_line = max_line;
+    z->lv_counts[d] = c + 1;
+}
+
+static size_t b_read_locals(sim_backend *b, sim_local_val *out, size_t cap)
+{
+    nat *z = b->impl;
+    int d, i, cnt;
+    size_t n = 0;
+    if (!z || z->lv_cur_depth < 1 || z->lv_cur_depth > NAT_WW_STACK_CAP) return 0;
+    d = z->lv_cur_depth - 1;
+    cnt = z->lv_counts[d];
+    for (i = 0; i < cnt; i++) {
+        const void *addr = z->lv_frames[d][i].addr;
+        uint32_t sz = z->lv_frames[d][i].size;
+        uint32_t fl = z->lv_frames[d][i].flags;
+        uint32_t smin = z->lv_frames[d][i].min_line;
+        uint32_t smax = z->lv_frames[d][i].max_line;
+        uint64_t raw;
+        double val = 0;
+        size_t target = n, k;
+        /* 内側の字句ブロックで宣言された変数は、現在停止行がそのブロック内にあるときだけ返す */
+        if (smin > 0 && z->lv_cur_line > 0 && (z->lv_cur_line < smin || z->lv_cur_line > smax))
+            continue;
+        raw = nat_read_u64_le((uint64_t)(uintptr_t)addr, sz);
+        if (fl & 4u) {
+            if (sz == 4) { uint32_t u = (uint32_t)raw; float fv; memcpy(&fv, &u, sizeof fv); val = (double)fv; }
+            else { double dv; memcpy(&dv, &raw, sizeof dv); val = dv; }
+        } else if (fl & 2u) {
+            int bits = (int)(sz * 8);
+            int64_t sv = (bits < 64 && (raw & (1ULL << (bits - 1)))) ? (int64_t)(raw | (~0ULL << bits)) : (int64_t)raw;
+            val = (double)sv;
+        } else {
+            val = (double)raw;
+        }
+        /* 同名変数が外側と内側で両方有効な場合は、内側の変数を優先して上書きする */
+        if (out) {
+            for (k = 0; k < n && k < cap; k++) {
+                if (strcmp(out[k].name, z->lv_frames[d][i].name) == 0) { target = k; break; }
+            }
+            if (target < cap) {
+                out[target].name = z->lv_frames[d][i].name;
+                out[target].type_name = (fl & 4u) ? (sz == 4 ? "float" : "double") : ((fl & 2u) ? "int" : "uint");
+                out[target].is_param = (fl & 1u) ? 1 : 0;
+                out[target].is_float = (fl & 4u) ? 1 : 0;
+                out[target].is_signed = (fl & 2u) ? 1 : 0;
+                out[target].size = sz;
+                out[target].raw = raw;
+                out[target].value = val;
+            }
+        }
+        if (target == n) n++;
+    }
+    return n;
 }
 
 static void host_write_pre(const void *dst, unsigned int size, unsigned int unit_tag, int local_id)
@@ -3573,6 +3673,7 @@ static void connect_host(nat *z)
     void (*wpost)(const void *, unsigned int, unsigned int, int) = host_write_post;
     void (*went)(int) = host_enter;
     void (*wlv)(int) = host_leave;
+    void (*hlv)(const void *, unsigned int, unsigned int, const char *, unsigned int, unsigned int, int) = host_local;
     g_clear_nat = z;
     if (z->host_slot) memcpy((void *)(uintptr_t)z->host_slot, &fn, sizeof fn);
     if (z->trace_host_slot) memcpy((void *)(uintptr_t)z->trace_host_slot, &tfn, sizeof tfn);
@@ -3580,6 +3681,7 @@ static void connect_host(nat *z)
     if (z->ww_post_slot) memcpy((void *)(uintptr_t)z->ww_post_slot, &wpost, sizeof wpost);
     if (z->ww_enter_slot) memcpy((void *)(uintptr_t)z->ww_enter_slot, &went, sizeof went);
     if (z->ww_leave_slot) memcpy((void *)(uintptr_t)z->ww_leave_slot, &wlv, sizeof wlv);
+    if (z->lv_host_slot) memcpy((void *)(uintptr_t)z->lv_host_slot, &hlv, sizeof hlv);
     sync_native_trace_active(z);
 }
 #endif
@@ -3756,6 +3858,7 @@ sim_backend *native_backend_open(const sim_open_opts *o, int *handled, char *err
         b->write_watch_read = b_write_watch_read;
         b->write_watch_detail = b_write_watch_detail;
         b->write_watch_clear = b_write_watch_clear;
+        b->read_locals = b_read_locals;
     }
     b->close = b_close;
     b->print_info = b_print_info;

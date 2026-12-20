@@ -1356,6 +1356,158 @@ static int b_write_watch_detail(sim_backend *b, uint64_t seq,
     return -1;
 }
 
+/* 命令の SP 変化量（+ は解放/復元、- は確保）を返す。
+ * RET/RETI/RETB のときは *is_ret = 1、分岐・CALL・スキップ・直接 SP 代入のときは *stops_flow = 1。 */
+static int rl78_insn_sp_delta(rl78_cpu *cpu, uint32_t addr, int *out_delta,
+                              int *is_ret, int *stops_flow)
+{
+    char d[64];
+    int len = rl78_disasm(cpu, addr, d, sizeof d);
+    uint8_t op0, op1;
+    *out_delta = 0;
+    *is_ret = 0;
+    *stops_flow = 0;
+    if (len <= 0) { *stops_flow = 1; return 0; }
+    op0 = rl78_bus_read8(cpu, addr);
+    op1 = len >= 2 ? rl78_bus_read8(cpu, addr + 1u) : 0;
+    if (op0 == 0xD7u || (op0 == 0x61u && (op1 == 0xECu || op1 == 0xFCu))) {
+        *is_ret = 1;
+        return len;
+    }
+    if (op0 == 0x10u) { *out_delta = (int)op1; return len; }          /* ADDW SP, #imm8 */
+    if (op0 == 0x20u) { *out_delta = -(int)op1; return len; }         /* SUBW SP, #imm8 */
+    if (op0 == 0xC0u || op0 == 0xC2u || op0 == 0xC4u || op0 == 0xC6u) {
+        *out_delta = 2; return len;                                   /* POP rp */
+    }
+    if (op0 == 0xC1u || op0 == 0xC3u || op0 == 0xC5u || op0 == 0xC7u) {
+        *out_delta = -2; return len;                                  /* PUSH rp */
+    }
+    if (op0 == 0x61u && op1 == 0xCDu) { *out_delta = 2; return len; } /* POP PSW */
+    if (op0 == 0x61u && op1 == 0xDDu) { *out_delta = -2; return len; }/* PUSH PSW */
+    if (d[0] == 'B' || strncmp(d, "CALL", 4) == 0 || strncmp(d, "SK", 2) == 0 ||
+        strncmp(d, "MOVW SP,", 8) == 0 || strncmp(d, "MOV SP", 6) == 0) {
+        *stops_flow = 1;
+    }
+    return len;
+}
+
+static size_t b_read_locals(sim_backend *b, sim_local_val *out, size_t cap)
+{
+    be_t *z = b->impl;
+    uint32_t pc, sp;
+    const rl78_funcinfo *fi = NULL;
+    size_t i, n = 0;
+    if (!z || !z->cpu) return 0;
+    pc = rl78_get_reg(z->cpu, RL78_REG_PC);
+    sp = rl78_get_reg(z->cpu, RL78_REG_SP);
+    for (i = 0; i < z->st.nfuncs; i++) {
+        const rl78_funcinfo *f = &z->st.funcs[i];
+        if (!f->nlocals) continue;
+        if (pc >= f->f.addr && f->size && pc < f->f.addr + f->size) { fi = f; break; }
+    }
+    if (!fi) return 0;
+    /* CA78K0R の LMF はスタック変数・レジスタ引数ともプロローグ完了後の格納先を記録する。
+     * 行番号表で関数入口より後ろにある最小のアドレスを本体開始とみなし、
+     * プロローグ未完了の位置では変数を返さない。さらにエピローグで SP 復元・フレーム破棄が
+     * 始まった位置（RET 到達や、残り解放量がプロローグ確保量と一致しない位置）でも返さない。 */
+    {
+        uint32_t body_addr = 0, fn_end = fi->f.addr + fi->size;
+        int frame_bytes = 0, prologue_ok = 0;
+        int cur_delta = 0, cur_ret = 0, cur_stop = 0;
+        for (i = 0; i < z->st.nlines; i++) {
+            uint32_t la = z->st.lines[i].addr;
+            if (la > fi->f.addr && la < fn_end) {
+                if (body_addr == 0 || la < body_addr) body_addr = la;
+            }
+        }
+        if (pc <= fi->f.addr || (body_addr > 0 && pc < body_addr)) return 0;
+        rl78_insn_sp_delta(z->cpu, pc, &cur_delta, &cur_ret, &cur_stop);
+        if (cur_ret) return 0;
+        if (body_addr > fi->f.addr) {
+            uint32_t a = fi->f.addr;
+            int steps = 0;
+            prologue_ok = 1;
+            while (a < body_addr && steps++ < 64) {
+                int delta = 0, is_ret = 0, stop = 0;
+                int len = rl78_insn_sp_delta(z->cpu, a, &delta, &is_ret, &stop);
+                if (len <= 0 || is_ret || stop) { prologue_ok = 0; break; }
+                frame_bytes -= delta;
+                a += (uint32_t)len;
+            }
+            if (a != body_addr) prologue_ok = 0;
+        }
+        if (prologue_ok) {
+            uint32_t a = pc;
+            int rem_free = 0, steps = 0;
+            while (a < fn_end && steps++ < 64) {
+                int delta = 0, is_ret = 0, stop = 0;
+                int len = rl78_insn_sp_delta(z->cpu, a, &delta, &is_ret, &stop);
+                if (len <= 0 || stop) break;
+                if (is_ret) {
+                    if (rem_free != frame_bytes) return 0;
+                    break;
+                }
+                rem_free += delta;
+                a += (uint32_t)len;
+            }
+        }
+        for (i = 0; i < (size_t)fi->nlocals; i++) {
+            const rl78_localinfo *lv = &fi->locals[i];
+            const sim_type *t = lv->type;
+            uint64_t raw = 0;
+            double val = 0;
+            if (!t || !lv->name || !lv->name[0]) continue;
+            if (t->kind != SIM_T_INT && t->kind != SIM_T_UINT && t->kind != SIM_T_BOOL &&
+                t->kind != SIM_T_FLOAT && t->kind != SIM_T_PTR) continue;
+            if (t->size < 1 || t->size > 8) continue;
+            if (lv->is_reg) {
+                if (lv->loc <= 7u) {
+                    raw = rl78_get_reg(z->cpu, (rl78_reg)(RL78_REG_X + lv->loc)) & 0xFFu;
+                } else if (lv->loc >= 0x100u && lv->loc <= 0x103u) {
+                    raw = rl78_get_reg(z->cpu, (rl78_reg)(RL78_REG_AX + (lv->loc - 0x100u))) & 0xFFFFu;
+                } else {
+                    continue;
+                }
+            } else {
+                uint32_t addr = 0xF0000u + ((sp + lv->loc) & 0xFFFFu);
+                raw = peek_u64_le(z->cpu, addr, t->size);
+            }
+            if (t->kind == SIM_T_FLOAT) {
+                if (t->size == 4) {
+                    uint32_t u = (uint32_t)raw;
+                    float fv;
+                    memcpy(&fv, &u, sizeof fv);
+                    val = (double)fv;
+                } else {
+                    double dv;
+                    memcpy(&dv, &raw, sizeof dv);
+                    val = dv;
+                }
+            } else if (t->kind == SIM_T_INT) {
+                int bits = (int)(t->size * 8);
+                int64_t sv = (bits < 64 && (raw & (1ULL << (bits - 1))))
+                                 ? (int64_t)(raw | (~0ULL << bits))
+                                 : (int64_t)raw;
+                val = (double)sv;
+            } else {
+                val = (double)raw;
+            }
+            if (out && n < cap) {
+                out[n].name = lv->name;
+                out[n].type_name = t->name ? t->name : "";
+                out[n].is_param = lv->is_param;
+                out[n].is_float = (t->kind == SIM_T_FLOAT);
+                out[n].is_signed = (t->kind == SIM_T_INT);
+                out[n].size = t->size;
+                out[n].raw = raw;
+                out[n].value = val;
+            }
+            n++;
+        }
+    }
+    return n;
+}
+
 static void b_write_watch_clear(sim_backend *b)
 {
     be_t *z = b->impl;
@@ -2333,6 +2485,7 @@ sim_backend *sim_backend_open(const sim_open_opts *o, char *err, size_t errlen)
     b->write_watch_read = b_write_watch_read;
     b->write_watch_detail = b_write_watch_detail;
     b->write_watch_clear = b_write_watch_clear;
+    b->read_locals = b_read_locals;
     b->lookup_var = NULL;
     b->close = b_close;
     b->ptr_to_addr = b_ptr_to_addr;

@@ -9,6 +9,8 @@ export interface SymbolAction {
   label: string;
   title?: string;
   enabled?: (s: SymbolEntry) => boolean;
+  /** true のとき構造体・配列など集約型の行にもアクションボタンを表示する */
+  allowAggregate?: boolean;
   onPick: (s: SymbolEntry) => void;
 }
 
@@ -51,7 +53,8 @@ export function SymbolRow({ entry, depth, actions, names }: { entry: ResolvedSym
           {displaySignalName(entry.name, names)}
         </span>
         <span className={cn("text-[10px]", entry.resolutionError ? "text-red-500" : "text-gray-400 truncate max-w-[70px]")}>{entry.resolutionError ? "解決できません" : entry.type || entry.kind}</span>
-        {(!aggregate || entry.kind === "ptr") && actions.map((a) => {
+        {actions.map((a) => {
+          if (aggregate && entry.kind !== "ptr" && !a.allowAggregate) return null;
           const ok = !entry.resolutionError && (a.enabled ? a.enabled(entry) : true);
           return (
             <button key={a.label} disabled={!ok} title={a.title}

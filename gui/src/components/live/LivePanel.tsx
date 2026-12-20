@@ -1,4 +1,4 @@
-import React, { useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import { AlertTriangle, ChevronDown, ChevronRight, PanelRightClose, PanelRightOpen } from "lucide-react";
 import { VariantsPanel } from "./VariantsPanel";
 import { InputPanel } from "./InputPanel";
@@ -58,23 +58,84 @@ function TriggerTitle() {
 /** ライブモードの右パネル（入力パネルと変数モニタ）。 */
 export function LivePanel() {
   const [open, setOpen] = useState(true);
+  const [width, setWidth] = useState<number>(() => {
+    try {
+      const saved = Number(localStorage.getItem("sim_gui_right_width"));
+      if (Number.isFinite(saved) && saved >= 220 && saved <= 760) return saved;
+    } catch { /* ignore */ }
+    return 360;
+  });
+  const panelRef = useRef<HTMLDivElement>(null);
+  const resizerRef = useRef<HTMLDivElement>(null);
+  const isResizing = useRef(false);
+  const widthRef = useRef(width);
+  widthRef.current = width;
+
+  useEffect(() => {
+    const onMove = (e: MouseEvent) => {
+      if (!isResizing.current || !panelRef.current) return;
+      let next = Math.round(window.innerWidth - e.clientX);
+      if (next < 220) next = 220;
+      const maxW = Math.min(760, window.innerWidth - 320);
+      if (next > maxW) next = maxW;
+      widthRef.current = next;
+      panelRef.current.style.width = `${next}px`;
+      window.dispatchEvent(new Event("resize"));
+    };
+    const onUp = () => {
+      if (!isResizing.current) return;
+      isResizing.current = false;
+      document.body.style.cursor = "default";
+      resizerRef.current?.classList.remove("bg-blue-500");
+      setWidth(widthRef.current);
+      try { localStorage.setItem("sim_gui_right_width", String(widthRef.current)); } catch { /* ignore */ }
+    };
+    document.addEventListener("mousemove", onMove);
+    document.addEventListener("mouseup", onUp);
+    return () => {
+      document.removeEventListener("mousemove", onMove);
+      document.removeEventListener("mouseup", onUp);
+    };
+  }, []);
+
   return (
-    <div className={cn("flex flex-col flex-shrink-0 bg-white dark:bg-slate-800 border-l border-gray-300 dark:border-gray-700 overflow-hidden transition-[width]",
-      open ? "w-[360px]" : "w-7")}>
-      <button className="flex items-center justify-center h-7 text-gray-500 hover:text-blue-500 border-b border-gray-200 dark:border-slate-700"
-        title={open ? "パネルを閉じる" : "入力・監視パネルを開く"}
-        onClick={() => { setOpen(!open); setTimeout(() => window.dispatchEvent(new Event("resize")), 0); }}>
-        {open ? <span className="flex items-center gap-1 text-xs"><PanelRightClose size={14} /> 入力・監視</span> : <PanelRightOpen size={14} />}
-      </button>
-      {(
-        <div className="flex-1 overflow-auto" hidden={!open}>
-          <Section title={<VariantsTitle />} keepMounted defaultOpen={false}><VariantsPanel /></Section>
-          <Section title={<TriggerTitle />} defaultOpen={false}><TriggerPanel /></Section>
-          <Section title="書換元逆引き" defaultOpen={false}><WriteWatchPanel /></Section>
-          <Section title="入力パネル"><InputPanel /></Section>
-          <Section title="変数モニタ"><VariableMonitor /></Section>
-        </div>
+    <>
+      {open && (
+        <div
+          ref={resizerRef}
+          onMouseDown={(e) => {
+            isResizing.current = true;
+            document.body.style.cursor = "col-resize";
+            resizerRef.current?.classList.add("bg-blue-500");
+            e.preventDefault();
+          }}
+          className="w-1 bg-[#e0e0e0] dark:bg-gray-700 hover:bg-blue-500 cursor-col-resize z-50 transition-colors shrink-0"
+          title="ドラッグして右パネルの幅を変更"
+        />
       )}
-    </div>
+      <div
+        ref={panelRef}
+        style={open ? { width: `${width}px` } : undefined}
+        className={cn(
+          "flex flex-col flex-shrink-0 bg-white dark:bg-slate-800 border-l border-gray-300 dark:border-gray-700 overflow-hidden",
+          !open && "w-7",
+        )}
+      >
+        <button className="flex items-center justify-center h-7 text-gray-500 hover:text-blue-500 border-b border-gray-200 dark:border-slate-700"
+          title={open ? "パネルを閉じる" : "入力・監視パネルを開く"}
+          onClick={() => { setOpen(!open); setTimeout(() => window.dispatchEvent(new Event("resize")), 0); }}>
+          {open ? <span className="flex items-center gap-1 text-xs"><PanelRightClose size={14} /> 入力・監視</span> : <PanelRightOpen size={14} />}
+        </button>
+        {(
+          <div className="flex-1 overflow-auto" hidden={!open}>
+            <Section title={<VariantsTitle />} keepMounted defaultOpen={false}><VariantsPanel /></Section>
+            <Section title={<TriggerTitle />} defaultOpen={false}><TriggerPanel /></Section>
+            <Section title="書換元逆引き" keepMounted defaultOpen={false}><WriteWatchPanel /></Section>
+            <Section title="入力パネル"><InputPanel /></Section>
+            <Section title="変数モニタ"><VariableMonitor /></Section>
+          </div>
+        )}
+      </div>
+    </>
   );
 }

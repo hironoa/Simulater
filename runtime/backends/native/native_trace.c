@@ -53,15 +53,17 @@ static int map_intern(native_trace_map *m, const char *file, uint32_t line, cons
 
 /* ---- メタデータテーブル ---- */
 
-typedef enum { MD_NONE = 0, MD_FILE, MD_SCOPE, MD_LOC } md_kind;
+typedef enum { MD_NONE = 0, MD_FILE, MD_SCOPE, MD_LOC, MD_LOCAL_VAR, MD_TYPE } md_kind;
 
 typedef struct {
     md_kind kind;
-    char *path;        /* MD_FILE: 結合済みパス */
+    char *path;        /* MD_FILE: 結合済みパス / MD_LOCAL_VAR: 変数名 */
     char *func;        /* MD_SCOPE (DISubprogram): 関数名 */
-    int file_md;       /* MD_SCOPE: !DIFile の番号 (-1 = なし) */
-    int parent_md;     /* MD_SCOPE / MD_LOC: scope の番号 (-1 = なし) */
-    uint32_t line;     /* MD_LOC: 行番号 */
+    int file_md;       /* MD_SCOPE: !DIFile の番号 (-1 = なし) / MD_LOCAL_VAR: type_md */
+    int parent_md;     /* MD_SCOPE / MD_LOC: scope の番号 (-1 = なし) / MD_TYPE: baseType */
+    uint32_t line;     /* MD_LOC: 行番号 / MD_LOCAL_VAR: is_param / MD_TYPE: flags (bit1=signed, bit2=float) */
+    uint32_t min_line; /* MD_SCOPE: 字句ブロック内の最小行番号 */
+    uint32_t max_line; /* MD_SCOPE: 字句ブロック内の最大行番号 */
 } md_node;
 
 typedef struct {
@@ -213,11 +215,72 @@ static void parse_metadata(const char *text, size_t len, md_tab *t)
                         nd->parent_md = extract_md_ref(line, lend, "scope: ");
                         nd->file_md = -1;
                     }
+                } else if (strstr(line, "!DILocalVariable(") && !strstr(line, "DIFlagArtificial")) {
+                    md_node *nd = md_slot(t, (size_t)id);
+                    if (nd) {
+                        nd->kind = MD_LOCAL_VAR;
+                        free(nd->path);
+                        nd->path = extract_quoted(line, lend, "name: ");
+                        nd->file_md = extract_md_ref(line, lend, "type: ");
+                        nd->line = strstr(line, "arg: ") ? 1u : 0u;
+                        nd->parent_md = extract_md_ref(line, lend, "scope: ");
+                    }
+                } else if (strstr(line, "!DIBasicType(")) {
+                    md_node *nd = md_slot(t, (size_t)id);
+                    if (nd) {
+                        uint32_t fl = 0;
+                        nd->kind = MD_TYPE;
+                        if (strstr(line, "DW_ATE_signed") && !strstr(line, "DW_ATE_unsigned")) fl |= 2u;
+                        if (strstr(line, "DW_ATE_float")) fl |= 4u;
+                        nd->line = fl;
+                        nd->parent_md = -1;
+                        nd->file_md = -1;
+                    }
+                } else if (strstr(line, "!DIDerivedType(")) {
+                    md_node *nd = md_slot(t, (size_t)id);
+                    if (nd) {
+                        nd->kind = MD_TYPE;
+                        nd->line = 0;
+                        nd->parent_md = strstr(line, "DW_TAG_pointer_type") ? -1 : extract_md_ref(line, lend, "baseType: ");
+                        nd->file_md = -1;
+                    }
+                } else if (strstr(line, "!DICompositeType(")) {
+                    md_node *nd = md_slot(t, (size_t)id);
+                    if (nd) {
+                        nd->kind = MD_TYPE;
+                        if (strstr(line, "DW_TAG_enumeration_type")) {
+                            nd->line = 0;
+                            nd->parent_md = extract_md_ref(line, lend, "baseType: ");
+                        } else {
+                            /* 配列・構造体・共用体などの集約型はスカラー登録から除外するためのフラグ (8) を付与 */
+                            nd->line = 8u;
+                            nd->parent_md = -1;
+                        }
+                        nd->file_md = -1;
+                    }
                 }
                 free(line);
             }
         }
         p = nl ? nl + 1 : end;
+    }
+    /* 全 MD_LOC の行番号を親チェーンの各 MD_SCOPE (字句ブロック) の [min_line, max_line] へ集計する */
+    {
+        size_t i;
+        for (i = 0; i < t->cap; i++) {
+            uint32_t ln;
+            int cur, guard = 0;
+            if (t->a[i].kind != MD_LOC || t->a[i].line == 0) continue;
+            ln = t->a[i].line;
+            cur = t->a[i].parent_md;
+            while (cur >= 0 && (size_t)cur < t->cap && guard++ < 64) {
+                md_node *sc = &t->a[cur];
+                if (sc->kind != MD_SCOPE) break;
+                if (sc->min_line == 0 || ln < sc->min_line) sc->min_line = ln;
+                if (ln > sc->max_line) sc->max_line = ln;
+                cur = sc->parent_md;
+            }
+        }
     }
 }
 
@@ -364,6 +427,106 @@ static int parse_store_inst(const char *op, const char *end, uint32_t *size_out,
     return 1;
 }
 
+typedef struct {
+    char reg[64];
+    uint32_t size;
+} alloca_rec;
+
+/* %reg = alloca <scalar_type> ... を解析してレジスタ名とサイズ(1..8)を返す */
+static int parse_alloca_inst(const char *p, const char *le, char *reg_out, size_t reg_cap, uint32_t *size_out)
+{
+    const char *q = p, *eq, *op, *ts, *te;
+    size_t n;
+    uint32_t sz = 0;
+    while (q < le && (*q == ' ' || *q == '\t')) q++;
+    if (q >= le || *q != '%') return 0;
+    eq = memchr(q, '=', (size_t)(le - q));
+    if (!eq) return 0;
+    te = eq;
+    while (te > q && (te[-1] == ' ' || te[-1] == '\t')) te--;
+    n = (size_t)(te - q);
+    if (n < 2 || n >= reg_cap) return 0;
+    op = eq + 1;
+    while (op < le && (*op == ' ' || *op == '\t')) op++;
+    if (!starts_with_word(op, le, "alloca")) return 0;
+    ts = op + 6;
+    while (ts < le && (*ts == ' ' || *ts == '\t')) ts++;
+    te = ts;
+    while (te < le && *te != ',' && *te != ' ' && *te != '\t') te++;
+    if (te == ts) return 0;
+    /* 配列 alloca ([N x ...]) や構造体 (%struct...)、動的要素数付き VLA (alloca i32, i64 %n) は対象外、スカラーのみ */
+    {
+        size_t tn = (size_t)(te - ts);
+        const char *rest = te;
+        if (tn == 2 && !memcmp(ts, "i8", 2)) sz = 1;
+        else if (tn == 3 && !memcmp(ts, "i16", 3)) sz = 2;
+        else if (tn == 3 && !memcmp(ts, "i32", 3)) sz = 4;
+        else if (tn == 3 && !memcmp(ts, "i64", 3)) sz = 8;
+        else if (tn == 5 && !memcmp(ts, "float", 5)) sz = 4;
+        else if (tn == 6 && !memcmp(ts, "double", 6)) sz = 8;
+        else if (tn == 3 && !memcmp(ts, "ptr", 3)) sz = 8;
+        else return 0;
+        while (rest < le && (*rest == ' ' || *rest == '\t')) rest++;
+        if (rest < le && *rest == ',') {
+            rest++;
+            while (rest < le && (*rest == ' ' || *rest == '\t')) rest++;
+            if (rest < le && *rest != '!' &&
+                !starts_with_word(rest, le, "align") &&
+                !starts_with_word(rest, le, "addrspace")) {
+                return 0;
+            }
+        }
+    }
+    memcpy(reg_out, q, n);
+    reg_out[n] = 0;
+    *size_out = sz;
+    return 1;
+}
+
+static const char *split_ir_arg(const char *p, const char *end, const char **arg_s, const char **arg_e);
+
+/* call void @llvm.dbg.declare(metadata ptr %x, metadata !ID, ...) または #dbg_declare(ptr %x, !ID, ...) */
+static int parse_dbg_declare(const char *p, const char *le, char *reg_out, size_t reg_cap, int *md_id_out)
+{
+    const char *hit = strstr(p, "dbg.declare(");
+    const char *a1s, *a1e, *a2s, *a2e, *q;
+    size_t n;
+    if (!hit || hit >= le) hit = strstr(p, "#dbg_declare(");
+    if (!hit || hit >= le) return 0;
+    hit = memchr(hit, '(', (size_t)(le - hit));
+    if (!hit) return 0;
+    q = split_ir_arg(hit + 1, le, &a1s, &a1e);
+    split_ir_arg(q, le, &a2s, &a2e);
+    /* 第 1 引数から %reg を取り出す */
+    q = memchr(a1s, '%', (size_t)(a1e - a1s));
+    if (!q) return 0;
+    {
+        const char *re = q + 1;
+        while (re < a1e && *re != ' ' && *re != '\t' && *re != ',' && *re != ')') re++;
+        n = (size_t)(re - q);
+        if (n < 2 || n >= reg_cap) return 0;
+        memcpy(reg_out, q, n);
+        reg_out[n] = 0;
+    }
+    /* 第 2 引数から !ID を取り出す */
+    q = memchr(a2s, '!', (size_t)(a2e - a2s));
+    if (!q || q + 1 >= a2e || !isdigit((unsigned char)q[1])) return 0;
+    *md_id_out = (int)strtoul(q + 1, NULL, 10);
+    return 1;
+}
+
+static uint32_t resolve_type_flags(const md_tab *t, int type_md)
+{
+    int cur = type_md, guard = 0;
+    while (cur >= 0 && (size_t)cur < t->cap && guard++ < 16) {
+        const md_node *nd = &t->a[cur];
+        if (nd->kind != MD_TYPE) break;
+        if (nd->line) return nd->line;
+        cur = nd->parent_md;
+    }
+    return 0;
+}
+
 /* カンマで区切られた引数 1 つを括弧ネストを考慮して切り出す */
 static const char *split_ir_arg(const char *p, const char *end, const char **arg_s, const char **arg_e)
 {
@@ -449,7 +612,11 @@ int native_trace_instrument(const char *text, size_t len, uint32_t unit_tag,
     int in_func = 0, in_entry = 0, entered = 0;
     int last_lid = -1;
     int any_inserted = 0;
-    unsigned int mlen_seq = 0;
+    unsigned int mlen_seq = 0, lv_seq = 0;
+    alloca_rec allocas[128];
+    int nallocas = 0;
+    sim_buf lv_globals;
+    sim_buf_init(&lv_globals);
 
     memset(&md, 0, sizeof md);
     parse_metadata(text, len, &md);
@@ -466,6 +633,7 @@ int native_trace_instrument(const char *text, size_t len, uint32_t unit_tag,
                 in_entry = 1;
                 entered = 0;
                 last_lid = -1;
+                nallocas = 0;
             }
             sim_buf_add(out, p, (size_t)(le - p));
             if (nl) sim_buf_addc(out, '\n');
@@ -509,11 +677,28 @@ int native_trace_instrument(const char *text, size_t len, uint32_t unit_tag,
                          starts_with_word(op, le, "cleanuppad");
             int is_alloca = starts_with_word(op, le, "alloca");
             int is_ret = starts_with_word(op, le, "ret");
-            int is_dbg_intrin = contains_sub(op, le, "@llvm.dbg.") || contains_sub(op, le, "@llvm.lifetime.");
+            int is_dbg_intrin = contains_sub(op, le, "@llvm.dbg.") || contains_sub(op, le, "@llvm.lifetime.") ||
+                                ((size_t)(le - ltrim) >= 5 && memcmp(ltrim, "#dbg_", 5) == 0);
             int cur_lid = last_lid;
             uint32_t st_sz = 0;
             char st_dst[256], m_len[128], m_len32[128];
             int is_store = 0, is_memintrin = 0, m_is64 = 0;
+            char lv_reg[64];
+            int lv_md = -1;
+            int has_lv_decl = 0;
+
+            if (is_alloca && nallocas < 128) {
+                char ar[64];
+                uint32_t asz = 0;
+                if (parse_alloca_inst(p, le, ar, sizeof ar, &asz)) {
+                    snprintf(allocas[nallocas].reg, sizeof allocas[nallocas].reg, "%s", ar);
+                    allocas[nallocas].size = asz;
+                    nallocas++;
+                }
+            }
+            if (is_dbg_intrin && parse_dbg_declare(p, le, lv_reg, sizeof lv_reg, &lv_md)) {
+                has_lv_decl = 1;
+            }
 
             /* entry ブロック先頭の alloca 群が終わった直後に enter を差し込む */
             if (!entered && !is_phi && !(in_entry && is_alloca)) {
@@ -571,19 +756,56 @@ int native_trace_instrument(const char *text, size_t len, uint32_t unit_tag,
                 sim_buf_printf(out, "  call void @__sim_trace_store_post(ptr %s, i32 %s, i32 %u, i32 %d)\n",
                                st_dst, m_len32, (unsigned)unit_tag, cur_lid);
             }
+            if (has_lv_decl && entered && lv_md >= 0 && (size_t)lv_md < md.cap &&
+                md.a[lv_md].kind == MD_LOCAL_VAR && md.a[lv_md].path && md.a[lv_md].path[0]) {
+                int ai;
+                for (ai = 0; ai < nallocas; ai++) {
+                    if (strcmp(allocas[ai].reg, lv_reg) == 0) {
+                        const char *vname = md.a[lv_md].path;
+                        size_t vlen = strlen(vname);
+                        uint32_t tfl = resolve_type_flags(&md, md.a[lv_md].file_md);
+                        uint32_t fl;
+                        if (tfl & 8u) break; /* 集約型（配列・構造体・共用体）は登録対象外 */
+                        fl = (md.a[lv_md].line ? 1u : 0u) | tfl;
+                        uint32_t smin = 0, smax = 0;
+                        int sc_id = md.a[lv_md].parent_md;
+                        /* !DILexicalBlock (func == NULL) 内の変数はそのブロックの行範囲を付与する */
+                        if (sc_id >= 0 && (size_t)sc_id < md.cap && md.a[sc_id].kind == MD_SCOPE &&
+                            (!md.a[sc_id].func || !md.a[sc_id].func[0]) && md.a[sc_id].min_line > 0) {
+                            smin = md.a[sc_id].min_line;
+                            smax = md.a[sc_id].max_line;
+                        }
+                        unsigned int id = ++lv_seq;
+                        sim_buf_printf(&lv_globals,
+                                       "@.sim_lv.%u = private unnamed_addr constant [%zu x i8] c\"%s\\00\"\n",
+                                       id, vlen + 1, vname);
+                        sim_buf_printf(out,
+                                       "  call void @__sim_trace_local(ptr %s, i32 %u, i32 %u, ptr @.sim_lv.%u, i32 %u, i32 %u)\n",
+                                       lv_reg, allocas[ai].size, fl, id, smin, smax);
+                        any_inserted = 1;
+                        break;
+                    }
+                }
+            }
             p = nl ? nl + 1 : end;
             continue;
         }
     }
 
     if (any_inserted) {
+        if (lv_globals.len) {
+            sim_buf_addc(out, '\n');
+            sim_buf_add(out, lv_globals.p, lv_globals.len);
+        }
         sim_buf_adds(out, "\ndeclare void @__sim_trace_enter()\n"
                           "declare void @__sim_trace_leave()\n"
                           "declare void @__sim_trace_line(i32, i32)\n"
+                          "declare void @__sim_trace_local(ptr, i32, i32, ptr, i32, i32)\n"
                           "declare void @__sim_trace_store_pre(ptr, i32, i32, i32)\n"
                           "declare void @__sim_trace_store_post(ptr, i32, i32, i32)\n");
     }
 
+    sim_buf_free(&lv_globals);
     md_free(&md);
     return 0;
 }

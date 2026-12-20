@@ -33,6 +33,43 @@ static int test_dbg_cb(void *ctx, const sim_dbg_state *st)
     return idx < 16 ? r->actions[idx] : SIM_DBG_RUN;
 }
 
+typedef struct {
+    sim_backend *b;
+    int got_a, got_l8, got_l16, got_l32, got_r;
+    uint64_t val_a, val_l8, val_l16, val_l32, val_r;
+    int step_pause;
+    int seen_all_set;
+    int bad_after_set;
+    size_t last_n;
+    int stop_count;
+} locals_rec_t;
+
+static int test_locals_cb(void *ctx, const sim_dbg_state *st)
+{
+    locals_rec_t *lr = ctx;
+    if (lr->b && lr->b->read_locals && st->func && strcmp(st->func, "f_locals") == 0) {
+        sim_local_val locs[32];
+        size_t n = lr->b->read_locals(lr->b, locs, 32), i;
+        int cur_a = 0, cur_l8 = 0, cur_l16 = 0, cur_l32 = 0;
+        uint64_t va = 0, v8 = 0, v16 = 0, v32 = 0;
+        lr->stop_count++;
+        lr->last_n = n;
+        for (i = 0; i < n; i++) {
+            if (strcmp(locs[i].name, "a") == 0) { lr->got_a = 1; lr->val_a = locs[i].raw; cur_a = 1; va = locs[i].raw; }
+            else if (strcmp(locs[i].name, "l8") == 0) { lr->got_l8 = 1; lr->val_l8 = locs[i].raw; cur_l8 = 1; v8 = locs[i].raw; }
+            else if (strcmp(locs[i].name, "l16") == 0) { lr->got_l16 = 1; lr->val_l16 = locs[i].raw; cur_l16 = 1; v16 = locs[i].raw; }
+            else if (strcmp(locs[i].name, "l32") == 0) { lr->got_l32 = 1; lr->val_l32 = locs[i].raw; cur_l32 = 1; v32 = locs[i].raw; }
+            else if (strcmp(locs[i].name, "r") == 0) { lr->got_r = 1; lr->val_r = locs[i].raw; }
+        }
+        if (cur_a && cur_l8 && cur_l16 && cur_l32 && va == 100 && v8 == 1 && v16 == 2 && v32 == 3) {
+            lr->seen_all_set = 1;
+        } else if (lr->seen_all_set && n > 0) {
+            lr->bad_after_set = 1;
+        }
+    }
+    return lr->step_pause ? SIM_DBG_PAUSE : SIM_DBG_RUN;
+}
+
 int main(int argc, char **argv)
 {
     const char *lmf = argc > 1 ? argv[1] : "tests/ca78k0r_probe/DefaultBuild/ca78k0r_probe.lmf";
@@ -223,6 +260,44 @@ int main(int argc, char **argv)
             nes = b->write_watch_read(b, 0, es_ev, 4);
             check(nes >= 1 && es_ev[nes - 1].new_val == 3, "TEST_ES write event recorded new_val == 3");
             check(b->write_watch_remove(b, 0xFFFFDu, 1) == 0, "write_watch_remove TEST_ES");
+        }
+    }
+
+    /* 自動ローカル変数 (f_locals) のブレーク停止時読み出し検証 */
+    {
+        const sim_func *floc = NULL;
+        for (i = 0; i < b->func_count(b); i++) {
+            const sim_func *f = b->func_at(b, i);
+            if (f && f->name && strcmp(f->name, "f_locals") == 0) { floc = f; break; }
+        }
+        check(floc != NULL && b->read_locals != NULL, "f_locals and read_locals present");
+        if (floc && b->read_locals) {
+            locals_rec_t lr;
+            int64_t args[1] = { 100 };
+            memset(&lr, 0, sizeof lr);
+            lr.b = b;
+            b->dbg_set_pause_cb(b, test_locals_cb, &lr);
+            check(b->bp_set(b, 0, 258) == 0, "bp_set probe.c:258 (f_locals return)");
+            check(b->call(b, floc, args, 1, &ret, err, sizeof err) == 0, "call f_locals(100)");
+            check(ret == 106, "f_locals(100) returned 106");
+            check(lr.got_a && lr.val_a == 100, "local param a == 100");
+            check(lr.got_l8 && lr.val_l8 == 1, "auto local l8 == 1");
+            check(lr.got_l16 && lr.val_l16 == 2, "auto local l16 == 2");
+            check(lr.got_l32 && lr.val_l32 == 3, "auto local l32 == 3");
+            check(lr.got_r && lr.val_r == 100, "auto local r == 100");
+            b->bp_remove(b, 0, 258);
+            /* 命令ごとの pause 停止でもプロローグ・エピローグ破棄後の誤読がないことを確認 */
+            memset(&lr, 0, sizeof lr);
+            lr.b = b;
+            lr.step_pause = 1;
+            b->dbg_request_pause(b);
+            check(b->call(b, floc, args, 1, &ret, err, sizeof err) == 0, "call f_locals(100) with per-insn pause");
+            check(ret == 106, "f_locals(100) with per-insn pause returned 106");
+            check(lr.stop_count >= 5, "per-insn pause stopped multiple times in f_locals");
+            check(lr.seen_all_set == 1, "per-insn pause observed valid locals (a=100,l8=1,l16=2,l32=3)");
+            check(lr.bad_after_set == 0, "no bogus locals returned during epilogue after SP restore");
+            check(lr.last_n == 0, "read_locals returns 0 at RET after SP restore");
+            b->dbg_set_pause_cb(b, NULL, NULL);
         }
     }
 
