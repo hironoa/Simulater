@@ -57,6 +57,7 @@ let pollTimer: ReturnType<typeof setTimeout> | null = null;
 let pollBusy = false;
 let pollAgain = false;
 let peekReqSeq = 0;
+let localsReqSeq = 0;
 
 export const useTraceStore = create<TraceStoreState>((set, get) => ({
   panelOpen: false,
@@ -176,9 +177,10 @@ export const useTraceStore = create<TraceStoreState>((set, get) => ({
   },
 
   sendDebugAction: async (api, action) => {
+    localsReqSeq++;
     try {
       const res = await api.debugAction(action);
-      set({ debug: res.debug, error: null });
+      set({ debug: res.debug, ...(res.debug.paused ? {} : { locals: [], localsFunc: "" }), error: null });
       void get().refreshState(api, false);
     } catch (e) {
       set({ error: e instanceof Error ? e.message : String(e) });
@@ -217,6 +219,7 @@ export const useTraceStore = create<TraceStoreState>((set, get) => ({
       if (res.debug?.paused) {
         void get().refreshLocals(api);
       } else if (res.debug && !res.debug.paused && get().locals.length > 0) {
+        localsReqSeq++;
         set({ locals: [], localsFunc: "" });
       }
     } catch (e) {
@@ -231,8 +234,15 @@ export const useTraceStore = create<TraceStoreState>((set, get) => ({
   },
 
   refreshLocals: async (api) => {
+    const seq = ++localsReqSeq;
     try {
       const res = await api.locals();
+      if (seq !== localsReqSeq) return;
+      const curDbg = get().debug;
+      if (!curDbg.paused) {
+        set({ locals: [], localsFunc: "" });
+        return;
+      }
       set({ locals: res.paused ? res.locals : [], localsFunc: res.paused ? res.func : "" });
     } catch { /* ignore */ }
   },
@@ -270,6 +280,8 @@ export const useTraceStore = create<TraceStoreState>((set, get) => ({
       const prevFile = st.debug.fileId;
       set({ debug: msg.debug });
       if (msg.debug.paused && (!prevPaused || msg.debug.line !== prevLine || msg.debug.fileId !== prevFile)) {
+        localsReqSeq++;
+        set({ locals: [], localsFunc: "" });
         if (!st.panelOpen) get().setPanelOpen(true, api);
         if (msg.debug.fileId >= 0 && msg.debug.line > 0) {
           get().jumpTo(api, msg.debug.fileId, msg.debug.line);
@@ -279,6 +291,7 @@ export const useTraceStore = create<TraceStoreState>((set, get) => ({
         return;
       }
       if (!msg.debug.paused && prevPaused) {
+        localsReqSeq++;
         set({ locals: [], localsFunc: "" });
       }
     }

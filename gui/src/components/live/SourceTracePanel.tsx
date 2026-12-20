@@ -38,23 +38,76 @@ function baseFileName(path: string): string {
 }
 
 /**
- * 監視信号名（例: "g_output", "a.c/g_count", "dir/a.c/g_count"）から、
- * 表示中ソースファイルに対応する C 識別子を取り出す。
+ * 監視信号名（例: "g_output", "a.c/g_count", "f_static1@cnt", "a.c/f_static1@cnt"）を解析し、
+ * 表示中ソースファイルに一致する場合に { ident, func? } を返す。
  * 別ファイルの static 変数には一致させない。
  */
-function signalToIdentifier(sig: string, currentFileName?: string): string | null {
+function parseSignalScope(sig: string, currentFileName?: string): { ident: string; func?: string } | null {
   const slash = sig.lastIndexOf("/");
-  if (slash < 0) {
-    return /^[A-Za-z_][A-Za-z0-9_]*$/.test(sig) ? sig : null;
+  let rest = sig;
+  if (slash >= 0) {
+    const filePart = sig.slice(0, slash);
+    rest = sig.slice(slash + 1);
+    if (!currentFileName) return null;
+    const curNorm = currentFileName.replace(/\\/g, "/");
+    const fileNorm = filePart.replace(/\\/g, "/");
+    if (!(curNorm === fileNorm || curNorm.endsWith("/" + fileNorm) || baseFileName(curNorm) === baseFileName(fileNorm))) {
+      return null;
+    }
   }
-  const filePart = sig.slice(0, slash);
-  const identPart = sig.slice(slash + 1);
-  if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(identPart)) return null;
-  if (!currentFileName) return null;
-  const curNorm = currentFileName.replace(/\\/g, "/");
-  const fileNorm = filePart.replace(/\\/g, "/");
-  if (curNorm === fileNorm || curNorm.endsWith("/" + fileNorm) || baseFileName(curNorm) === baseFileName(fileNorm)) {
-    return identPart;
+  const at = rest.indexOf("@");
+  if (at > 0) {
+    const func = rest.slice(0, at);
+    const ident = rest.slice(at + 1);
+    if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(func) || !/^[A-Za-z_][A-Za-z0-9_]*$/.test(ident)) return null;
+    return { ident, func };
+  }
+  if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(rest)) return null;
+  return { ident: rest };
+}
+
+/**
+ * ソース内の関数名に対応するトップレベル関数本体の行範囲 [startLine, endLine] を推定する。
+ */
+function findFunctionRangeByName(lines: readonly string[], funcName: string): [number, number] | null {
+  if (!funcName) return null;
+  const nameRe = new RegExp(`\\b${funcName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\s*\\(`);
+  let depth = 0;
+  let funcStart = -1;
+  let matched = false;
+  for (let i = 0; i < lines.length; i++) {
+    const lineNo = i + 1;
+    const code = stripLineComment(lines[i]);
+    if (depth === 0 && nameRe.test(code)) {
+      matched = true;
+      funcStart = lineNo;
+    }
+    for (let k = 0; k < code.length; k++) {
+      const ch = code[k];
+      if (ch === "{") {
+        if (depth === 0) {
+          if (!matched) {
+            const prev = i > 0 ? stripLineComment(lines[i - 1]) : "";
+            if (nameRe.test(prev)) {
+              matched = true;
+              funcStart = lineNo - 1;
+            }
+          }
+        }
+        depth++;
+      } else if (ch === "}") {
+        if (depth > 0) depth--;
+        if (depth === 0) {
+          if (matched && funcStart > 0) return [funcStart, lineNo];
+          matched = false;
+          funcStart = -1;
+        }
+      } else if (ch === ";" && depth === 0 && matched) {
+        // プロトタイプ宣言だった
+        matched = false;
+        funcStart = -1;
+      }
+    }
   }
   return null;
 }
@@ -297,11 +350,24 @@ export function SourceTracePanel() {
     void useTraceStore.getState().refreshLocals(live.api);
   }, [debug.paused, debug.fileId, debug.line, live.api]);
 
-  // 変数名 -> 表示情報（ファイル全体のグローバル/static/波形ステップ値と、停止中関数内のローカル/関数内 static を分離）
-  const { varMap, localVarMap } = useMemo(() => {
+  // 変数名 -> 表示情報（ファイル全体の varMap と、関数行範囲ごとの scopedMaps を分離）
+  const { varMap, scopedMaps } = useMemo(() => {
     const map = new Map<string, VarBadge>();
-    const lmap = new Map<string, VarBadge>();
+    const byFunc = new Map<string, { range: [number, number]; map: Map<string, VarBadge> }>();
     const curFile = currentSource?.name;
+    const curLines = currentSource && !currentSource.error ? currentSource.lines : null;
+
+    const getFuncMap = (funcName: string): Map<string, VarBadge> | null => {
+      const existing = byFunc.get(funcName);
+      if (existing) return existing.map;
+      let range: [number, number] | null = null;
+      if (pausedFuncRange && debug.func === funcName) range = pausedFuncRange;
+      else if (curLines) range = findFunctionRangeByName(curLines, funcName);
+      if (!range) return null;
+      const entry = { range, map: new Map<string, VarBadge>() };
+      byFunc.set(funcName, entry);
+      return entry.map;
+    };
 
     // 波形上の短縮系列名 -> 元の監視名（例: "g_count" -> "a.c/g_count"）への逆マップ
     const seriesToRaw = new Map<string, string>();
@@ -309,7 +375,7 @@ export function SourceTracePanel() {
       seriesToRaw.set(short, raw);
     }
 
-    // 1. 現在値 (/api/peek) — "func@name" 形式の関数内 static は停止中関数専用の lmap へ入れる
+    // 1. 現在値 (/api/peek) — "func@name" 形式の関数内 static は該当関数の範囲専用マップへ入れる
     for (const [name, pv] of Object.entries(peekValues)) {
       const txt = formatNum(pv.value);
       const atIdx = name.indexOf("@");
@@ -317,12 +383,15 @@ export function SourceTracePanel() {
         const fnPart = name.slice(0, atIdx);
         const idPart = name.slice(atIdx + 1);
         if (debug.paused && selectedFileId === debug.fileId && debug.func === fnPart && idPart) {
-          lmap.set(idPart, {
-            name: idPart,
-            text: txt,
-            detail: `${name} = ${txt}${pv.type ? ` (${pv.type})` : ""} [関数内 static]`,
-            kind: "now",
-          });
+          const fm = getFuncMap(fnPart);
+          if (fm) {
+            fm.set(idPart, {
+              name: idPart,
+              text: txt,
+              detail: `${name} = ${txt}${pv.type ? ` (${pv.type})` : ""} [関数内 static]`,
+              kind: "now",
+            });
+          }
         }
         continue;
       }
@@ -333,20 +402,26 @@ export function SourceTracePanel() {
         kind: "now",
       });
     }
-    // 監視変数の最新値で補完
+    // 監視変数の最新値で補完（関数内 static を含む）
     for (const [name, v] of Object.entries(liveValues)) {
       if (v === null || v === undefined) continue;
-      const ident = signalToIdentifier(name, curFile);
-      if (!ident || map.has(ident)) continue;
+      const parsed = parseSignalScope(name, curFile);
+      if (!parsed) continue;
       const txt = typeof v === "number" ? formatNum(v) : String(v);
-      map.set(ident, {
-        name: ident,
+      const badge: VarBadge = {
+        name: parsed.ident,
         text: txt,
         detail: `${name} = ${txt} [現在値]`,
         kind: "now",
-      });
+      };
+      if (parsed.func) {
+        const fm = getFuncMap(parsed.func);
+        if (fm && !fm.has(parsed.ident)) fm.set(parsed.ident, badge);
+      } else if (!map.has(parsed.ident)) {
+        map.set(parsed.ident, badge);
+      }
     }
-    // 2. 逆引き履歴選択中なら、波形記録の該当ステップ値を上書き
+    // 2. 逆引き履歴選択中なら、波形記録の該当ステップ値を上書き（関数内 static も該当関数範囲へ上書き）
     // LiveRecord.toChartData() はシミュレータのステップ番号 s を s + 1 として格納する
     if (writePathHighlight && chartData && chartData.steps.length > 0) {
       const targetCycle = writePathHighlight.cycle;
@@ -356,34 +431,43 @@ export function SourceTracePanel() {
           const val = arr[idx];
           if (val === null || val === undefined) continue;
           const rawName = seriesToRaw.get(sig) ?? sig;
-          const ident = signalToIdentifier(rawName, curFile);
-          if (!ident) continue;
+          const parsed = parseSignalScope(rawName, curFile);
+          if (!parsed) continue;
           const txt = formatNum(val);
-          map.set(ident, {
-            name: ident,
+          const badge: VarBadge = {
+            name: parsed.ident,
             text: txt,
             detail: `${rawName} = ${txt} [波形 #${targetCycle}]`,
             kind: "wave",
+          };
+          if (parsed.func) {
+            const fm = getFuncMap(parsed.func);
+            if (fm) fm.set(parsed.ident, badge);
+          } else {
+            map.set(parsed.ident, badge);
+          }
+        }
+      }
+    }
+    // 3. ブレーク停止中の自動ローカル変数・引数（停止中関数と localsFunc が一致するときのみ最優先）
+    if (pausedFuncRange && locals.length > 0 && (!localsFunc || !debug.func || localsFunc === debug.func)) {
+      const fm = getFuncMap(debug.func || localsFunc || "__paused__");
+      if (fm) {
+        for (const loc of locals) {
+          const role = loc.isParam ? "引数" : "ローカル";
+          const hexPart = loc.hex ? ` (${loc.hex})` : "";
+          const typePart = loc.type ? ` / ${loc.type}` : "";
+          fm.set(loc.name, {
+            name: loc.name,
+            text: loc.text,
+            detail: `${loc.name} = ${loc.text}${hexPart} [${role}${typePart}]`,
+            kind: "local",
           });
         }
       }
     }
-    // 3. ブレーク停止中の自動ローカル変数・引数（停止中ファイルの停止中関数行範囲のみへ適用・最優先）
-    if (pausedFuncRange && locals.length > 0) {
-      for (const loc of locals) {
-        const role = loc.isParam ? "引数" : "ローカル";
-        const hexPart = loc.hex ? ` (${loc.hex})` : "";
-        const typePart = loc.type ? ` / ${loc.type}` : "";
-        lmap.set(loc.name, {
-          name: loc.name,
-          text: loc.text,
-          detail: `${loc.name} = ${loc.text}${hexPart} [${role}${typePart}]`,
-          kind: "local",
-        });
-      }
-    }
-    return { varMap: map, localVarMap: lmap };
-  }, [peekValues, liveValues, liveWatch, liveInputs, writePathHighlight, chartData, debug.paused, debug.fileId, debug.func, selectedFileId, pausedFuncRange, locals, currentSource]);
+    return { varMap: map, scopedMaps: Array.from(byFunc.values()) };
+  }, [peekValues, liveValues, liveWatch, liveInputs, writePathHighlight, chartData, debug.paused, debug.fileId, debug.func, selectedFileId, pausedFuncRange, locals, localsFunc, currentSource]);
 
   const { hitMap, maxTotalHits } = useMemo(() => {
     const map = new Map<number, { hits: number; totalHits: number; lastCycle: number }>();
@@ -438,10 +522,10 @@ export function SourceTracePanel() {
   };
 
   const renderCodeWithHover = (text: string, lineNo: number): { node: React.ReactNode; badges: VarBadge[] } => {
-    if (!showValues || (varMap.size === 0 && localVarMap.size === 0) || !text) {
+    if (!showValues || (varMap.size === 0 && scopedMaps.length === 0) || !text) {
       return { node: text || " ", badges: [] };
     }
-    const useLocals = pausedFuncRange !== null && lineNo >= pausedFuncRange[0] && lineNo <= pausedFuncRange[1];
+    const lineScoped = scopedMaps.find((s) => lineNo >= s.range[0] && lineNo <= s.range[1])?.map;
     const commentIdx = text.indexOf("//");
     const codePart = commentIdx >= 0 ? text.slice(0, commentIdx) : text;
     const commentPart = commentIdx >= 0 ? text.slice(commentIdx) : "";
@@ -453,7 +537,7 @@ export function SourceTracePanel() {
     let m: RegExpExecArray | null;
     while ((m = re.exec(codePart)) !== null) {
       const tok = m[0];
-      const badge = (useLocals ? localVarMap.get(tok) : undefined) ?? varMap.get(tok);
+      const badge = lineScoped?.get(tok) ?? varMap.get(tok);
       if (!badge) continue;
       if (m.index > last) parts.push(codePart.slice(last, m.index));
       parts.push(
