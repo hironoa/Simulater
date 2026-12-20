@@ -30,6 +30,34 @@ function formatNum(v: number): string {
   return Number(v.toPrecision(6)).toString();
 }
 
+function baseFileName(path: string): string {
+  const norm = path.replace(/\\/g, "/");
+  const idx = norm.lastIndexOf("/");
+  return idx >= 0 ? norm.slice(idx + 1) : norm;
+}
+
+/**
+ * 監視信号名（例: "g_output", "a.c/g_count", "dir/a.c/g_count"）から、
+ * 表示中ソースファイルに対応する C 識別子を取り出す。
+ * 別ファイルの static 変数には一致させない。
+ */
+function signalToIdentifier(sig: string, currentFileName?: string): string | null {
+  const slash = sig.lastIndexOf("/");
+  if (slash < 0) {
+    return /^[A-Za-z_][A-Za-z0-9_]*$/.test(sig) ? sig : null;
+  }
+  const filePart = sig.slice(0, slash);
+  const identPart = sig.slice(slash + 1);
+  if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(identPart)) return null;
+  if (!currentFileName) return null;
+  const curNorm = currentFileName.replace(/\\/g, "/");
+  const fileNorm = filePart.replace(/\\/g, "/");
+  if (curNorm === fileNorm || curNorm.endsWith("/" + fileNorm) || baseFileName(curNorm) === baseFileName(fileNorm)) {
+    return identPart;
+  }
+  return null;
+}
+
 interface VarBadge {
   name: string;
   text: string;
@@ -216,36 +244,37 @@ export function SourceTracePanel() {
       });
     }
     // 監視変数の最新値で補完
+    const curFile = currentSource?.name;
     for (const [name, v] of Object.entries(liveValues)) {
-      if (map.has(name) || v === null || v === undefined) continue;
+      if (v === null || v === undefined) continue;
+      const ident = signalToIdentifier(name, curFile);
+      if (!ident || map.has(ident)) continue;
       const txt = typeof v === "number" ? formatNum(v) : String(v);
-      map.set(name, {
-        name,
+      map.set(ident, {
+        name: ident,
         text: txt,
         detail: `${name} = ${txt} [現在値]`,
         kind: "now",
       });
     }
     // 2. 逆引き履歴選択中なら、波形記録の該当ステップ値を上書き
+    // LiveRecord.toChartData() はシミュレータのステップ番号 s を s + 1 として格納する
     if (writePathHighlight && chartData && chartData.steps.length > 0) {
       const targetCycle = writePathHighlight.cycle;
-      const idx = chartData.steps.indexOf(targetCycle);
+      const idx = chartData.steps.indexOf(targetCycle + 1);
       if (idx >= 0) {
         for (const [sig, arr] of Object.entries(chartData.seriesMap)) {
           const val = arr[idx];
           if (val === null || val === undefined) continue;
+          const ident = signalToIdentifier(sig, curFile);
+          if (!ident) continue;
           const txt = formatNum(val);
-          const badge: VarBadge = {
-            name: sig,
+          map.set(ident, {
+            name: ident,
             text: txt,
             detail: `${sig} = ${txt} [波形 #${targetCycle}]`,
             kind: "wave",
-          };
-          map.set(sig, badge);
-          const tail = sig.split(/[.@]/).pop();
-          if (tail && tail !== sig && !map.has(tail)) {
-            map.set(tail, { ...badge, name: tail });
-          }
+          });
         }
       }
     }
@@ -264,7 +293,7 @@ export function SourceTracePanel() {
       }
     }
     return map;
-  }, [peekValues, liveValues, writePathHighlight, chartData, debug.paused, locals]);
+  }, [peekValues, liveValues, writePathHighlight, chartData, debug.paused, locals, currentSource?.name]);
 
   const { hitMap, maxTotalHits } = useMemo(() => {
     const map = new Map<number, { hits: number; totalHits: number; lastCycle: number }>();

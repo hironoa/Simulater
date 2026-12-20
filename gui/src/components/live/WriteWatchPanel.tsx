@@ -31,11 +31,13 @@ export function WriteWatchPanel() {
     const wf = useWaveformStore.getState();
     const steps = wf.chartData?.steps;
     if (!steps || steps.length === 0) return;
-    let idx = steps.indexOf(cycle);
+    // LiveRecord.toChartData() はシミュレータのステップ番号 s を s + 1 として格納する
+    const targetStep = cycle + 1;
+    let idx = steps.indexOf(targetStep);
     if (idx < 0) {
       let bestDist = Infinity;
       for (let i = 0; i < steps.length; i++) {
-        const d = Math.abs(steps[i] - cycle);
+        const d = Math.abs(steps[i] - targetStep);
         if (d < bestDist) {
           bestDist = d;
           idx = i;

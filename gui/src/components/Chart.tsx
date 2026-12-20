@@ -647,8 +647,10 @@ export function Chart() {
       if (!chartInstance.current || !chartData || chartData.steps.length === 0) return;
       const hoverCursor = useWaveformStore.getState().hoverCursor;
       if (!hoverCursor) return;
-      const cycle = chartData.steps[hoverCursor.index];
-      if (typeof cycle === "number" && cycle > 0) {
+      const displayStep = chartData.steps[hoverCursor.index];
+      // LiveRecord.toChartData() はシミュレータのステップ番号 s を s + 1 で格納しているため 1 を戻す
+      const cycle = typeof displayStep === "number" ? displayStep - 1 : -1;
+      if (cycle > 0) {
         useTraceStore.getState().setWaveformClickedCycle(cycle);
       }
     };
