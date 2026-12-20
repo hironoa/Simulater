@@ -786,22 +786,12 @@ static void on_diff_row_b(void *ctx, sim_ctx *c, const char *func, int row_index
     ra = &dc->rows[idx];
     memset(&rb, 0, sizeof rb);
     collect_diff_row(c, &rb, out_refs, nout);
-    while (ia < ra->nvars && ib < rb.nvars) {
-        const diff_var_snap_t *va = &ra->vars[ia];
-        const diff_var_snap_t *vb = &rb.vars[ib];
-        int cmp = strcmp(va->name, vb->name);
-        int is_diff;
-        if (cmp < 0) { ia++; continue; }
-        if (cmp > 0) { ib++; continue; }
-        dc->compared_vars++;
-        if (va->text_val && vb->text_val)
-            is_diff = strcmp(va->text_val, vb->text_val) != 0;
-        else if (va->is_ptr && vb->is_ptr && va->size != vb->size)
-            /* 異なるアドレス幅間（LMF vs native）では NULL / 非 NULL の一致で比較 */
-            is_diff = ((va->raw == 0) != (vb->raw == 0));
-        else
-            is_diff = (vb->raw != va->raw);
-        if (is_diff) {
+    while (ia < ra->nvars || ib < rb.nvars) {
+        const diff_var_snap_t *va = ia < ra->nvars ? &ra->vars[ia] : NULL;
+        const diff_var_snap_t *vb = ib < rb.nvars ? &rb.vars[ib] : NULL;
+        int cmp = (va && vb) ? strcmp(va->name, vb->name) : (va ? -1 : 1);
+        if (cmp < 0) {
+            dc->compared_vars++;
             row_diffs++;
             if (!dc->first_diff_found) {
                 dc->first_diff_found = 1;
@@ -809,17 +799,63 @@ static void on_diff_row_b(void *ctx, sim_ctx *c, const char *func, int row_index
                         idx + 1, func && func[0] ? func : ra->func, row_index);
             }
             if (dc->diff_rows == 0 && shown < dc->max_diffs) {
-                char sa[64], sb[64];
-                if (va->text_val && vb->text_val) {
-                    snprintf(sa, sizeof sa, "%s", va->text_val);
-                    snprintf(sb, sizeof sb, "%s", vb->text_val);
-                } else {
-                    format_diff_val(va, va->raw, sa, sizeof sa);
-                    format_diff_val(vb, vb->raw, sb, sizeof sb);
-                }
-                fprintf(stdout, "  %-36s A=%-16s B=%-16s [%s]\n",
-                        va->name, sa, sb, va->file);
+                char sa[64];
+                if (va->text_val) snprintf(sa, sizeof sa, "%s", va->text_val);
+                else format_diff_val(va, va->raw, sa, sizeof sa);
+                fprintf(stdout, "  %-36s A=%-16s B=(なし)           [%s]\n", va->name, sa, va->file);
                 shown++;
+            }
+            ia++;
+            continue;
+        }
+        if (cmp > 0) {
+            dc->compared_vars++;
+            row_diffs++;
+            if (!dc->first_diff_found) {
+                dc->first_diff_found = 1;
+                fprintf(stdout, "最初のズレを検出: 実行 #%zu（関数 %s、ブロック内 %d 行目）\n",
+                        idx + 1, func && func[0] ? func : ra->func, row_index);
+            }
+            if (dc->diff_rows == 0 && shown < dc->max_diffs) {
+                char sb[64];
+                if (vb->text_val) snprintf(sb, sizeof sb, "%s", vb->text_val);
+                else format_diff_val(vb, vb->raw, sb, sizeof sb);
+                fprintf(stdout, "  %-36s A=(なし)           B=%-16s [%s]\n", vb->name, sb, vb->file);
+                shown++;
+            }
+            ib++;
+            continue;
+        }
+        {
+            int is_diff;
+            dc->compared_vars++;
+            if (va->text_val && vb->text_val)
+                is_diff = strcmp(va->text_val, vb->text_val) != 0;
+            else if (va->is_ptr && vb->is_ptr && va->size != vb->size)
+                /* 異なるアドレス幅間（LMF vs native）では NULL / 非 NULL の一致で比較 */
+                is_diff = ((va->raw == 0) != (vb->raw == 0));
+            else
+                is_diff = (vb->raw != va->raw);
+            if (is_diff) {
+                row_diffs++;
+                if (!dc->first_diff_found) {
+                    dc->first_diff_found = 1;
+                    fprintf(stdout, "最初のズレを検出: 実行 #%zu（関数 %s、ブロック内 %d 行目）\n",
+                            idx + 1, func && func[0] ? func : ra->func, row_index);
+                }
+                if (dc->diff_rows == 0 && shown < dc->max_diffs) {
+                    char sa[64], sb[64];
+                    if (va->text_val && vb->text_val) {
+                        snprintf(sa, sizeof sa, "%s", va->text_val);
+                        snprintf(sb, sizeof sb, "%s", vb->text_val);
+                    } else {
+                        format_diff_val(va, va->raw, sa, sizeof sa);
+                        format_diff_val(vb, vb->raw, sb, sizeof sb);
+                    }
+                    fprintf(stdout, "  %-36s A=%-16s B=%-16s [%s]\n",
+                            va->name, sa, sb, va->file);
+                    shown++;
+                }
             }
         }
         ia++;

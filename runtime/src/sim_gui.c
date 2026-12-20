@@ -357,7 +357,7 @@ done:
 
 static void eval_triggers_locked(void)
 {
-    int i, matched = 0, evaluated = 0;
+    int i, matched = 0;
     if (!G.trig_enabled || G.ntrigs <= 0) return;
     if (G.trig_armed) {
         if (G.trig_countdown > 0) G.trig_countdown--;
@@ -374,8 +374,8 @@ static void eval_triggers_locked(void)
         trig_cond_t *t = &G.trigs[i];
         double v = 0;
         int ok = 0;
+        /* 読み取れない条件は不成立として扱い、AND 判定の必要条件から除外しない */
         if (!t->ref || sim_ref_read_double(G.c, t->ref, &v) != 0) continue;
-        evaluated++;
         switch (t->op) {
         case TRIG_EQ: ok = (v == t->value); break;
         case TRIG_NE: ok = (v != t->value); break;
@@ -389,7 +389,7 @@ static void eval_triggers_locked(void)
         t->has_prev = 1;
         if (ok) matched++;
     }
-    if (evaluated > 0 && (G.trig_or ? matched > 0 : matched == evaluated)) {
+    if (G.trig_or ? matched > 0 : matched == G.ntrigs) {
         G.trig_fired = 1;
         G.trig_fired_step = G.step;
         snprintf(G.trig_summary, sizeof G.trig_summary, "ステップ %llu でトリガ成立", (unsigned long long)G.step);
@@ -2655,7 +2655,11 @@ static void api_triggers(sim_sock s, req_t *r)
                     return;
                 }
                 ref = sim_ref_parse(G.c, nm, err, sizeof err);
-                if (!ref) {
+                if (!ref || sim_ref_prefix(ref) == '$') {
+                    if (ref) {
+                        sim_ref_free(ref);
+                        snprintf(err, sizeof err, "'%s' はトリガ条件として読み取れません", nm);
+                    }
                     for (i = 0; i < nlist; i++) { free(list[i].name); sim_ref_free(list[i].ref); }
                     free(list);
                     sim_mutex_unlock(G.mu);
