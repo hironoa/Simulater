@@ -3,6 +3,7 @@ import { useShallow } from "zustand/react/shallow";
 import { Activity, ArrowDownToLine, ArrowUpFromLine, Code2, Eye, Pause, Play, StepForward, Trash2, X } from "lucide-react";
 import { liveController } from "../../live/controller";
 import { useLiveStore } from "../../live/liveStore";
+import { watchedSeriesNames } from "../../live/seriesNames";
 import { useTraceStore } from "../../live/traceStore";
 import { useWaveformStore } from "../../store/useWaveformStore";
 import { cn } from "../../utils/helpers";
@@ -58,6 +59,40 @@ function signalToIdentifier(sig: string, currentFileName?: string): string | nul
   return null;
 }
 
+/**
+ * 停止中の行番号（1始まり）を含むトップレベル関数本体の行範囲 [startLine, endLine] を推定する。
+ * 関数シグネチャ行（引数宣言）も含めるため、開始 '{' の直前 1 行（空でなければ）も含める。
+ */
+function findEnclosingFunctionRange(lines: readonly string[], targetLine: number): [number, number] | null {
+  if (targetLine < 1 || targetLine > lines.length) return null;
+  let depth = 0;
+  let funcStart = -1;
+  for (let i = 0; i < lines.length; i++) {
+    const lineNo = i + 1;
+    const code = stripLineComment(lines[i]);
+    for (let k = 0; k < code.length; k++) {
+      const ch = code[k];
+      if (ch === "{") {
+        if (depth === 0) {
+          funcStart = lineNo > 1 && lines[i - 1].trim() && !lines[i - 1].trim().endsWith(";") && !lines[i - 1].trim().endsWith("}")
+            ? lineNo - 1
+            : lineNo;
+        }
+        depth++;
+      } else if (ch === "}") {
+        if (depth > 0) depth--;
+        if (depth === 0 && funcStart > 0) {
+          if (targetLine >= funcStart && targetLine <= lineNo) {
+            return [funcStart, lineNo];
+          }
+          funcStart = -1;
+        }
+      }
+    }
+  }
+  return [targetLine, targetLine];
+}
+
 interface VarBadge {
   name: string;
   text: string;
@@ -109,6 +144,8 @@ export function SourceTracePanel() {
   const simRunning = useLiveStore((s) => s.sim.running);
   const simStep = useLiveStore((s) => s.sim.step);
   const liveValues = useLiveStore((s) => s.values);
+  const liveWatch = useLiveStore((s) => s.watch);
+  const liveInputs = useLiveStore((s) => s.inputs);
   const chartData = useWaveformStore((s) => s.chartData);
 
   const [filterInput, setFilterInput] = useState(funcFilter);
@@ -235,9 +272,18 @@ export function SourceTracePanel() {
     void useTraceStore.getState().refreshLocals(live.api);
   }, [debug.paused, debug.fileId, debug.line, live.api]);
 
-  // 変数名 -> 表示情報（優先度: ブレーク中の自動ローカル > 逆引き選択中の波形ステップ値 > 現在値）
-  const varMap = useMemo(() => {
+  // 変数名 -> 表示情報（ファイル全体のグローバル/static/波形ステップ値と、停止中関数内のローカル値を分離）
+  const { varMap, localVarMap, pausedFuncRange } = useMemo(() => {
     const map = new Map<string, VarBadge>();
+    const lmap = new Map<string, VarBadge>();
+    const curFile = currentSource?.name;
+
+    // 波形上の短縮系列名 -> 元の監視名（例: "g_count" -> "a.c/g_count"）への逆マップ
+    const seriesToRaw = new Map<string, string>();
+    for (const [raw, short] of watchedSeriesNames({ watch: liveWatch, inputs: liveInputs })) {
+      seriesToRaw.set(short, raw);
+    }
+
     // 1. 現在値 (/api/peek)
     for (const [name, pv] of Object.entries(peekValues)) {
       const txt = formatNum(pv.value);
@@ -249,7 +295,6 @@ export function SourceTracePanel() {
       });
     }
     // 監視変数の最新値で補完
-    const curFile = currentSource?.name;
     for (const [name, v] of Object.entries(liveValues)) {
       if (v === null || v === undefined) continue;
       const ident = signalToIdentifier(name, curFile);
@@ -271,25 +316,28 @@ export function SourceTracePanel() {
         for (const [sig, arr] of Object.entries(chartData.seriesMap)) {
           const val = arr[idx];
           if (val === null || val === undefined) continue;
-          const ident = signalToIdentifier(sig, curFile);
+          const rawName = seriesToRaw.get(sig) ?? sig;
+          const ident = signalToIdentifier(rawName, curFile);
           if (!ident) continue;
           const txt = formatNum(val);
           map.set(ident, {
             name: ident,
             text: txt,
-            detail: `${sig} = ${txt} [波形 #${targetCycle}]`,
+            detail: `${rawName} = ${txt} [波形 #${targetCycle}]`,
             kind: "wave",
           });
         }
       }
     }
-    // 3. ブレーク停止中の自動ローカル変数・引数（停止中ファイルを表示しているときのみ最優先）
-    if (debug.paused && selectedFileId === debug.fileId && locals.length > 0) {
+    // 3. ブレーク停止中の自動ローカル変数・引数（停止中ファイルの停止中関数行範囲のみへ適用）
+    let range: [number, number] | null = null;
+    if (debug.paused && selectedFileId === debug.fileId && locals.length > 0 && currentSource && !currentSource.error) {
+      range = findEnclosingFunctionRange(currentSource.lines, debug.line);
       for (const loc of locals) {
         const role = loc.isParam ? "引数" : "ローカル";
         const hexPart = loc.hex ? ` (${loc.hex})` : "";
         const typePart = loc.type ? ` / ${loc.type}` : "";
-        map.set(loc.name, {
+        lmap.set(loc.name, {
           name: loc.name,
           text: loc.text,
           detail: `${loc.name} = ${loc.text}${hexPart} [${role}${typePart}]`,
@@ -297,8 +345,8 @@ export function SourceTracePanel() {
         });
       }
     }
-    return map;
-  }, [peekValues, liveValues, writePathHighlight, chartData, debug.paused, debug.fileId, selectedFileId, locals, currentSource?.name]);
+    return { varMap: map, localVarMap: lmap, pausedFuncRange: range };
+  }, [peekValues, liveValues, liveWatch, liveInputs, writePathHighlight, chartData, debug.paused, debug.fileId, debug.line, selectedFileId, locals, currentSource]);
 
   const { hitMap, maxTotalHits } = useMemo(() => {
     const map = new Map<number, { hits: number; totalHits: number; lastCycle: number }>();
@@ -352,10 +400,11 @@ export function SourceTracePanel() {
     return "bg-sky-100/70 dark:bg-sky-900/35";
   };
 
-  const renderCodeWithHover = (text: string): { node: React.ReactNode; badges: VarBadge[] } => {
-    if (!showValues || varMap.size === 0 || !text) {
+  const renderCodeWithHover = (text: string, lineNo: number): { node: React.ReactNode; badges: VarBadge[] } => {
+    if (!showValues || (varMap.size === 0 && localVarMap.size === 0) || !text) {
       return { node: text || " ", badges: [] };
     }
+    const useLocals = pausedFuncRange !== null && lineNo >= pausedFuncRange[0] && lineNo <= pausedFuncRange[1];
     const commentIdx = text.indexOf("//");
     const codePart = commentIdx >= 0 ? text.slice(0, commentIdx) : text;
     const commentPart = commentIdx >= 0 ? text.slice(commentIdx) : "";
@@ -367,7 +416,7 @@ export function SourceTracePanel() {
     let m: RegExpExecArray | null;
     while ((m = re.exec(codePart)) !== null) {
       const tok = m[0];
-      const badge = varMap.get(tok);
+      const badge = (useLocals ? localVarMap.get(tok) : undefined) ?? varMap.get(tok);
       if (!badge) continue;
       if (m.index > last) parts.push(codePart.slice(last, m.index));
       parts.push(
@@ -598,7 +647,7 @@ export function SourceTracePanel() {
                 const isWriteHere = writePathHighlight !== null && writePathHighlight.writeFileId === selectedFileId && writePathHighlight.writeLine === lineNo;
                 const isWritePath = writePathLineSet.has(lineNo);
                 const isJump = jumpTarget?.fileId === selectedFileId && jumpTarget?.line === lineNo;
-                const { node: codeNode, badges } = renderCodeWithHover(text);
+                const { node: codeNode, badges } = renderCodeWithHover(text, lineNo);
                 return (
                   <div
                     key={lineNo}
