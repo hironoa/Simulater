@@ -18,6 +18,7 @@ typedef struct {
     uint8_t cls, naux;
     const uint8_t *aux;
     uint32_t index;
+    uint32_t bf_line;
     sim_type *tag;
     int state; /* 0=未読、1=復元中、2=正常、3=不正 */
     int reported;
@@ -378,6 +379,8 @@ int rl78_lmf_load(rl78_elf *e, rl78_symtab *t, rl78_warns *w,
             fi->f.is_external = s->cls == 0x26;
             fi->f.ret = lmf_type(&types,s,1,0); fi->size = s->aux ? u32(s->aux+4) : 0;
             for (j = i+1; j < n && syms[j].cls != 0x67; j++) {
+                if (syms[j].cls == 0x65 && !strcmp(syms[j].name,".bf") && syms[j].aux && !s->bf_line)
+                    s->bf_line = u16(syms[j].aux + 4);
                 if (syms[j].cls == 0x65 && !strcmp(syms[j].name,".ef")) break;
                 if ((syms[j].x & 3) == 2 && (syms[j].cls == 3 || syms[j].cls == 0x26)) break;
                 if (syms[j].cls == 9 || syms[j].cls == 0x11) np++;
@@ -432,6 +435,36 @@ int rl78_lmf_load(rl78_elf *e, rl78_symtab *t, rl78_warns *w,
                 u->size = s->aux ? u16(s->aux+6) : 0;
                 if (u->size==1 || u->size==2 || u->size==4) { u->kind=SIM_T_UINT; u->name=u->size==1?"uint8":u->size==2?"uint16":"uint32"; }
                 v->type = u;
+            }
+        }
+    }
+    /* セクションの行番号表（docs/LMF_FORMAT.md 7 節: (addr_or_sym, ln) の 8 バイト組） */
+    for (i = 0; i < (uint32_t)e->nsect; i++) {
+        const uint8_t *p = d + (size_t)shoff + i * 52;
+        uint32_t ptrD = u32(p + 36);
+        uint16_t nlnno = u16(p + 44);
+        uint16_t j;
+        int cur_fid = -1;
+        uint32_t cur_bf = 0;
+        const char *cur_func = "";
+        if (!nlnno) continue;
+        for (j = 0; j < nlnno; j++) {
+            uint32_t a = u32(d + ptrD + (size_t)j * 8);
+            uint32_t ln = u32(d + ptrD + (size_t)j * 8 + 4);
+            if (ln == 0) {
+                if (a < count && by_index[a]) {
+                    const lsymbol *fn = by_index[a];
+                    cur_fid = rl78_symtab_add_src_file(t, fn->file);
+                    cur_bf = fn->bf_line;
+                    cur_func = cname(fn->name);
+                } else {
+                    cur_fid = -1;
+                    cur_bf = 0;
+                    cur_func = "";
+                }
+            } else if (cur_fid >= 0 && a < 0x100000u) {
+                uint32_t abs_line = cur_bf ? (cur_bf + ln - 1u) : ln;
+                rl78_symtab_add_line(t, a, cur_fid, abs_line, cur_func);
             }
         }
     }

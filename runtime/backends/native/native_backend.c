@@ -37,6 +37,7 @@
 #include "native_backend.h"
 #include "native_rewrite.h"
 #include "native_near.h"
+#include "native_trace.h"
 #include "native_coff.h"
 #include "native_layout.h"
 
@@ -101,7 +102,8 @@ typedef struct {
     char *src;                   /* ソースのパス */
     char *base;                  /* キャッシュの中の名前（拡張子なし） */
     char *obj, *dep, *sig, *input, *pp, *rw;
-    char *ll, *nll, *decl;       /* LLVM IR、読み替えた IR、定義のない名前を調べるための宣言（どれもキャッシュに残す） */
+    char *ll, *nll, *tll, *tmap, *decl; /* LLVM IR、読み替えた IR、トレース計装 IR、行マップ、宣言 */
+    uint32_t unit_tag;
     native_rewrite_stats stats;
     native_near_stats nst;       /* inttoptr の読み替えの数 */
     int pre;                     /* sim_native_pre.h を差し込む */
@@ -163,6 +165,40 @@ typedef struct {
     uint32_t pc_size;
 } clear_var_t;
 
+#define NAT_MAX_WW 32
+#define NAT_WEV_CAP 256
+#define NAT_WW_STACK_CAP 32
+#define NAT_WW_PATH_CAP 256
+
+typedef struct {
+    char *name;
+    uint64_t addr;
+    uint32_t size;
+    uint64_t pending_old;
+    int pending_hit;
+} nat_ww_t;
+
+typedef struct {
+    sim_call_frame frames[NAT_WW_STACK_CAP];
+    size_t nframes;
+    int32_t path_lids[NAT_WW_PATH_CAP];
+    size_t npath;
+    int32_t *cycle_lids;
+    size_t ncycle;
+} nat_wev_detail_t;
+
+typedef struct {
+    int file_id;
+    uint32_t line;
+    char *func;
+} nat_src_line_t;
+
+typedef struct {
+    uint32_t unit_tag;
+    int32_t *local_to_lid;
+    size_t nlocal;
+} nat_tunit_t;
+
 typedef struct {
     sim_backend b;
     sim_cfg cfg;
@@ -184,6 +220,7 @@ typedef struct {
     char *dll_data;             /* DLL のファイルを閉じるまで保持する */
     int opt;
     int near_on;                 /* native_near: 整数からポインタへの変換を near の番地として読み替える */
+    int trace_inst;              /* 1 なら LLVM IR にソース行トレース用の呼び出しを差し込む */
     unsigned timeout_ms;
 #ifdef _WIN32
     HANDLE watcher, exception_handler;
@@ -218,8 +255,53 @@ typedef struct {
     const char **lay_lm_only, **lay_dll_names, **lay_src_names, **lay_amb_names;
     int n_lm_only, n_dll_names, n_src_names, n_amb_names;
     uint64_t host_slot;          /* DLL の __sim_host_clear の番地（0 は見つからない） */
+    uint64_t trace_host_slot;    /* DLL の __sim_host_trace_line の番地 */
+    uint64_t trace_active_slot;  /* DLL の __sim_trace_active の番地 */
+    uint64_t ww_active_slot;     /* DLL の __sim_ww_active の番地 */
+    uint64_t ww_pre_slot;        /* DLL の __sim_host_write_pre の番地 */
+    uint64_t ww_post_slot;       /* DLL の __sim_host_write_post の番地 */
+    uint64_t ww_enter_slot;      /* DLL の __sim_host_enter の番地 */
+    uint64_t ww_leave_slot;      /* DLL の __sim_host_leave の番地 */
     volatile uint64_t clear_calls, clear_vars;
     volatile int clear_warned_args, clear_warned_nolayout;
+    /* リアルタイムソースコードトレース・ブレークポイント */
+    sim_src_file *src_files;
+    char **src_names;
+    char **src_paths;
+    size_t nsrc_files;
+    nat_src_line_t *src_lines;
+    size_t nsrc_lines;
+    nat_tunit_t *tunits;
+    size_t ntunits;
+    uint32_t *line_hits, *line_total_hits, *line_last_cycle;
+    uint8_t *line_bp;
+    size_t nline_bps;
+    int trace_enabled;
+    int trace_keep_on_reset;
+    char *trace_func_filter;
+    sim_trace_event *trace_ring;
+    size_t trace_cap, trace_head, trace_count;
+    uint64_t trace_seq;
+    uint32_t trace_cycle;
+    int32_t trace_last_lid;
+    sim_dbg_pause_cb dbg_cb;
+    void *dbg_ctx;
+    int dbg_mode;
+    int dbg_step_depth;
+    int32_t dbg_step_lid, dbg_last_lid;
+    /* 変数書き換え元の逆引き */
+    nat_ww_t wwatches[NAT_MAX_WW];
+    int nwwatches;
+    sim_write_event *wevents;
+    nat_wev_detail_t *wdetails;
+    size_t wev_head, wev_count;
+    uint64_t wev_seq;
+    int32_t ww_stack_lids[NAT_WW_STACK_CAP];
+    size_t ww_depth;
+    int32_t ww_path[NAT_WW_PATH_CAP];
+    size_t ww_path_head, ww_path_count;
+    int32_t ww_path_last_lid;
+    uint8_t *ww_cycle_seen;
 } nat;
 
 /* ---- 小物 ---- */
@@ -350,6 +432,37 @@ static void nat_free(nat *z)
     free((void *)z->lay_dll_names);
     free((void *)z->lay_src_names);
     free((void *)z->lay_amb_names);
+    if (z->src_names) {
+        size_t k;
+        for (k = 0; k < z->nsrc_files; k++) { free(z->src_names[k]); free(z->src_paths[k]); }
+        free(z->src_names);
+        free(z->src_paths);
+    }
+    free(z->src_files);
+    if (z->src_lines) {
+        size_t k;
+        for (k = 0; k < z->nsrc_lines; k++) free(z->src_lines[k].func);
+        free(z->src_lines);
+    }
+    if (z->tunits) {
+        size_t k;
+        for (k = 0; k < z->ntunits; k++) free(z->tunits[k].local_to_lid);
+        free(z->tunits);
+    }
+    free(z->line_hits);
+    free(z->line_total_hits);
+    free(z->line_last_cycle);
+    free(z->line_bp);
+    free(z->trace_func_filter);
+    free(z->trace_ring);
+    for (i = 0; i < z->nwwatches; i++) free(z->wwatches[i].name);
+    if (z->wdetails) {
+        size_t k;
+        for (k = 0; k < NAT_WEV_CAP; k++) free(z->wdetails[k].cycle_lids);
+        free(z->wdetails);
+    }
+    free(z->ww_cycle_seen);
+    free(z->wevents);
     free(z);
 }
 
@@ -1118,6 +1231,7 @@ static int build(nat *z, char *err, size_t errlen)
      * 4: LLVM IR を経由する 4 段のコンパイルにし、.rw に inttoptr の読み替えの数を足した */
     key = hash_str(key, "rewrite-4");
     key = hash_str(key, z->near_on ? "near-on" : "near-off");
+    key = hash_str(key, z->trace_inst ? "trace-on" : "trace-off");
     free(ver);
     for (i = 0; i < nflags; i++) key = hash_str(key, flags[i]);
     {
@@ -1179,11 +1293,15 @@ static int build(nat *z, char *err, size_t errlen)
             u->decl = unit_path(z, src, ".decl");
             u->ll = unit_path(z, src, ".ll");
             u->nll = unit_path(z, src, ".near.ll");
+            u->tll = unit_path(z, src, ".trace.ll");
+            u->tmap = unit_path(z, src, ".tmap");
+            u->unit_tag = (uint32_t)(hash_str(SIM_CC_FNV_INIT, src) & 0x7fffffffu) | 1u;
         }
         reason = unit_fresh(z, &cache, u, &reason_file);
         if (reason == UNIT_FRESH && u->pre) {
             if (!read_rewrite_stats(u)) reason = UNIT_RW;
             else if (!decl_ok(u->decl)) reason = UNIT_DECL;
+            else if (z->trace_inst && sim_path_kind(u->tmap) != 1) reason = UNIT_RW;
         }
         u->compile = reason != UNIT_FRESH;
         if (!u->compile) { z->nreused++; continue; }
@@ -1204,6 +1322,8 @@ static int build(nat *z, char *err, size_t errlen)
             sim_remove_file(u->decl);
             sim_remove_file(u->ll);
             sim_remove_file(u->nll);
+            sim_remove_file(u->tll);
+            sim_remove_file(u->tmap);
         }
         u->argv =sim_xcalloc((size_t)nflags + 16, sizeof *u->argv);
         k = 0;
@@ -1316,6 +1436,19 @@ static int build(nat *z, char *err, size_t errlen)
                         native_near(text, len, &out, &u->nst);
                         bad = bad || sim_write_file(u->nll, sim_buf_cstr(&out), out.len);
                     } else memset(&u->nst, 0, sizeof u->nst);
+                    if (z->trace_inst && !bad) {
+                        sim_buf tout;
+                        native_trace_map tmap;
+                        const char *ir_src = z->near_on ? sim_buf_cstr(&out) : text;
+                        size_t ir_len = z->near_on ? out.len : len;
+                        sim_buf_init(&tout);
+                        native_trace_map_init(&tmap, u->unit_tag);
+                        native_trace_instrument(ir_src, ir_len, u->unit_tag, &tout, &tmap);
+                        bad = bad || sim_write_file(u->tll, sim_buf_cstr(&tout), tout.len);
+                        bad = bad || native_trace_map_write(&tmap, u->tmap);
+                        native_trace_map_free(&tmap);
+                        sim_buf_free(&tout);
+                    }
                     free(text);
                     sim_buf_printf(&stats, "%d %d %d %d %d %d %d\n", u->stats.int_replaced,
                                    u->stats.int_dropped, u->stats.short_added, u->stats.asm_removed,
@@ -1331,7 +1464,7 @@ static int build(nat *z, char *err, size_t errlen)
                     u->argv[k++] = z->cc;
                     for (j = 0; j < nflags - z->nmacros - 2 * z->nincs; j++) u->argv[k++] = flags[j];
                     u->argv[k++] = "-c";
-                    u->argv[k++] = z->near_on ? u->nll : u->ll;
+                    u->argv[k++] = z->trace_inst ? u->tll : (z->near_on ? u->nll : u->ll);
                     u->argv[k++] = "-o";
                     u->argv[k++] = u->obj;
                     u->argv[k] = NULL;
@@ -1452,6 +1585,73 @@ static int build(nat *z, char *err, size_t errlen)
     }
     z->build_sec = (double)(sim_now_ns() - t0) / 1e9;
     if (z->ncompiled || z->linked) say(z, "native: DLL ができました（%.1f 秒）\n", z->build_sec);
+    if (z->trace_inst) {
+        size_t cap_files = 0, cap_lines = 0;
+        z->tunits = sim_xcalloc((size_t)z->nsrcs + 1, sizeof *z->tunits);
+        z->ntunits = 0;
+        for (i = 0; i < z->nsrcs; i++) {
+            native_trace_map tm;
+            size_t sidx;
+            nat_tunit_t *tu;
+            if (!units[i].tmap || native_trace_map_read(&tm, units[i].tmap)) continue;
+            tu = &z->tunits[z->ntunits++];
+            tu->unit_tag = tm.unit_tag;
+            tu->nlocal = tm.nsites;
+            tu->local_to_lid = sim_xmalloc((tm.nsites ? tm.nsites : 1) * sizeof *tu->local_to_lid);
+            for (sidx = 0; sidx < tm.nsites; sidx++) {
+                const native_trace_site *site = &tm.sites[sidx];
+                int fid = -1;
+                size_t k2;
+                int32_t lid = -1;
+                for (k2 = 0; k2 < z->nsrc_files; k2++) {
+                    if (!strcmp(z->src_paths[k2], site->file)) { fid = (int)k2; break; }
+                }
+                if (fid < 0) {
+                    if (z->nsrc_files == cap_files) {
+                        cap_files = cap_files ? cap_files * 2 : 32;
+                        z->src_names = sim_xrealloc(z->src_names, cap_files * sizeof *z->src_names);
+                        z->src_paths = sim_xrealloc(z->src_paths, cap_files * sizeof *z->src_paths);
+                        z->src_files = sim_xrealloc(z->src_files, cap_files * sizeof *z->src_files);
+                    }
+                    fid = (int)z->nsrc_files++;
+                    z->src_names[fid] = sim_xstrdup(sim_basename(site->file));
+                    z->src_paths[fid] = sim_xstrdup(site->file);
+                    z->src_files[fid].id = fid;
+                    z->src_files[fid].name = z->src_names[fid];
+                    z->src_files[fid].path = sim_path_kind(z->src_paths[fid]) == 1 ? z->src_paths[fid] : NULL;
+                }
+                for (k2 = 0; k2 < z->nsrc_lines; k2++) {
+                    if (z->src_lines[k2].file_id == fid && z->src_lines[k2].line == site->line) {
+                        lid = (int32_t)k2;
+                        break;
+                    }
+                }
+                if (lid < 0) {
+                    if (z->nsrc_lines == cap_lines) {
+                        cap_lines = cap_lines ? cap_lines * 2 : 256;
+                        z->src_lines = sim_xrealloc(z->src_lines, cap_lines * sizeof *z->src_lines);
+                    }
+                    lid = (int32_t)z->nsrc_lines++;
+                    z->src_lines[lid].file_id = fid;
+                    z->src_lines[lid].line = site->line;
+                    z->src_lines[lid].func = sim_xstrdup(site->func ? site->func : "");
+                }
+                tu->local_to_lid[sidx] = lid;
+            }
+            native_trace_map_free(&tm);
+        }
+        /* src_files のポインタを realloc 後の最終位置に揃える */
+        for (i = 0; (size_t)i < z->nsrc_files; i++) {
+            z->src_files[i].name = z->src_names[i];
+            z->src_files[i].path = sim_path_kind(z->src_paths[i]) == 1 ? z->src_paths[i] : NULL;
+        }
+        z->line_hits = sim_xcalloc(z->nsrc_lines ? z->nsrc_lines : 1, sizeof *z->line_hits);
+        z->line_total_hits = sim_xcalloc(z->nsrc_lines ? z->nsrc_lines : 1, sizeof *z->line_total_hits);
+        z->line_last_cycle = sim_xcalloc(z->nsrc_lines ? z->nsrc_lines : 1, sizeof *z->line_last_cycle);
+        z->line_bp = sim_xcalloc(z->nsrc_lines ? z->nsrc_lines : 1, sizeof *z->line_bp);
+        z->trace_last_lid = -1;
+        z->dbg_last_lid = -1;
+    }
     rc = 0;
 out_link:
     free(want);
@@ -1462,6 +1662,7 @@ out:
     for (i = 0; i < nunits; i++) {
         free(units[i].src); free(units[i].base); free(units[i].obj); free(units[i].dep); free(units[i].sig);
         free(units[i].input); free(units[i].pp); free(units[i].rw); free(units[i].decl); free(units[i].ll); free(units[i].nll);
+        free(units[i].tll); free(units[i].tmap);
         free(units[i].argv);
     }
     free(units);
@@ -1540,6 +1741,294 @@ static int b_alloc(sim_backend *b, size_t size, uint64_t *addr, char *err, size_
     return 0;
 }
 
+#ifdef _WIN32
+static void sync_native_trace_active(nat *z)
+{
+    int active;
+    if (!z) return;
+    if (z->trace_active_slot) {
+        active = z->trace_enabled || z->nwwatches > 0 || (z->dbg_cb && (z->nline_bps > 0 || z->dbg_mode != SIM_DBG_RUN));
+        *(volatile int *)(uintptr_t)z->trace_active_slot = active ? 1 : 0;
+    }
+    if (z->ww_active_slot) {
+        *(volatile int *)(uintptr_t)z->ww_active_slot = z->nwwatches > 0 ? 1 : 0;
+    }
+}
+#endif
+
+static void b_trace_clear(sim_backend *b)
+{
+    nat *z = b->impl;
+    if (z->line_hits && z->nsrc_lines) memset(z->line_hits, 0, z->nsrc_lines * sizeof *z->line_hits);
+    if (z->line_total_hits && z->nsrc_lines) memset(z->line_total_hits, 0, z->nsrc_lines * sizeof *z->line_total_hits);
+    if (z->line_last_cycle && z->nsrc_lines) memset(z->line_last_cycle, 0, z->nsrc_lines * sizeof *z->line_last_cycle);
+    z->trace_head = 0;
+    z->trace_count = 0;
+    z->trace_cycle = 0;
+    z->trace_last_lid = -1;
+}
+
+static size_t b_src_file_count(sim_backend *b) { return ((nat *)b->impl)->nsrc_files; }
+
+static const sim_src_file *b_src_file_at(sim_backend *b, size_t i)
+{
+    nat *z = b->impl;
+    return i < z->nsrc_files ? &z->src_files[i] : NULL;
+}
+
+static int b_trace_configure(sim_backend *b, const sim_trace_cfg *cfg)
+{
+    nat *z = b->impl;
+    size_t want_cap;
+    if (!cfg) return -1;
+    z->trace_enabled = cfg->enabled ? 1 : 0;
+    z->trace_keep_on_reset = cfg->keep_on_reset ? 1 : 0;
+    free(z->trace_func_filter);
+    z->trace_func_filter = (cfg->func_filter && cfg->func_filter[0]) ? sim_xstrdup(cfg->func_filter) : NULL;
+    want_cap = cfg->max_events ? cfg->max_events : 2000;
+    if (want_cap > 100000) want_cap = 100000;
+    if (z->trace_enabled && (!z->trace_ring || z->trace_cap != want_cap)) {
+        free(z->trace_ring);
+        z->trace_ring = sim_xcalloc(want_cap, sizeof *z->trace_ring);
+        z->trace_cap = want_cap;
+        z->trace_head = 0;
+        z->trace_count = 0;
+    }
+#ifdef _WIN32
+    sync_native_trace_active(z);
+#endif
+    return 0;
+}
+
+static void b_trace_begin_cycle(sim_backend *b, uint32_t cycle)
+{
+    nat *z = b->impl;
+    z->trace_cycle = cycle;
+    z->trace_last_lid = -1;
+    if (z->line_hits && z->nsrc_lines) memset(z->line_hits, 0, z->nsrc_lines * sizeof *z->line_hits);
+}
+
+static size_t b_trace_read_hits(sim_backend *b, sim_trace_hit *out, size_t cap, int only_last_cycle)
+{
+    nat *z = b->impl;
+    size_t i, n = 0;
+    for (i = 0; i < z->nsrc_lines; i++) {
+        uint32_t cnt = only_last_cycle > 0 ? z->line_hits[i] : z->line_total_hits[i];
+        if (only_last_cycle >= 0 && !cnt) continue;
+        if (out && n < cap) {
+            out[n].file_id = z->src_lines[i].file_id;
+            out[n].line = z->src_lines[i].line;
+            out[n].hits = z->line_hits[i];
+            out[n].total_hits = z->line_total_hits[i];
+            out[n].last_cycle = z->line_last_cycle[i];
+            out[n].func = z->src_lines[i].func ? z->src_lines[i].func : "";
+        }
+        n++;
+    }
+    return n;
+}
+
+static size_t b_trace_read_events(sim_backend *b, uint64_t after_seq, sim_trace_event *out, size_t cap)
+{
+    nat *z = b->impl;
+    size_t i, n = 0;
+    if (!z->trace_ring || !z->trace_count) return 0;
+    for (i = 0; i < z->trace_count; i++) {
+        const sim_trace_event *ev = &z->trace_ring[(z->trace_head + i) % z->trace_cap];
+        if (ev->seq <= after_seq) continue;
+        if (out && n < cap) out[n] = *ev;
+        n++;
+    }
+    return n;
+}
+
+static int b_bp_set(sim_backend *b, int file_id, uint32_t line)
+{
+    nat *z = b->impl;
+    size_t i;
+    if (!z->line_bp || !z->nsrc_lines) return -1;
+    for (i = 0; i < z->nsrc_lines; i++) {
+        if (z->src_lines[i].file_id == file_id && z->src_lines[i].line == line) {
+            if (!z->line_bp[i]) { z->line_bp[i] = 1; z->nline_bps++; }
+#ifdef _WIN32
+            sync_native_trace_active(z);
+#endif
+            return 0;
+        }
+    }
+    return -1;
+}
+
+static int b_bp_remove(sim_backend *b, int file_id, uint32_t line)
+{
+    nat *z = b->impl;
+    size_t i;
+    if (!z->line_bp || !z->nsrc_lines) return -1;
+    for (i = 0; i < z->nsrc_lines; i++) {
+        if (z->src_lines[i].file_id == file_id && z->src_lines[i].line == line) {
+            if (z->line_bp[i]) { z->line_bp[i] = 0; if (z->nline_bps) z->nline_bps--; }
+#ifdef _WIN32
+            sync_native_trace_active(z);
+#endif
+            return 0;
+        }
+    }
+    return -1;
+}
+
+static size_t b_bp_list(sim_backend *b, sim_bp_loc *out, size_t cap)
+{
+    nat *z = b->impl;
+    size_t i, n = 0;
+    if (!z->line_bp) return 0;
+    for (i = 0; i < z->nsrc_lines; i++) {
+        if (!z->line_bp[i]) continue;
+        if (out && n < cap) { out[n].file_id = z->src_lines[i].file_id; out[n].line = z->src_lines[i].line; }
+        n++;
+    }
+    return n;
+}
+
+static void b_dbg_set_pause_cb(sim_backend *b, sim_dbg_pause_cb cb, void *ctx)
+{
+    nat *z = b->impl;
+    z->dbg_cb = cb;
+    z->dbg_ctx = ctx;
+#ifdef _WIN32
+    sync_native_trace_active(z);
+#endif
+}
+
+static void b_dbg_request_pause(sim_backend *b)
+{
+    nat *z = b->impl;
+    z->dbg_mode = SIM_DBG_PAUSE;
+#ifdef _WIN32
+    sync_native_trace_active(z);
+#endif
+}
+
+static int b_write_watch_add(sim_backend *b, const char *name, uint64_t addr, uint32_t size)
+{
+    nat *z = b->impl;
+    int i;
+    if (!name || !size) return -1;
+    for (i = 0; i < z->nwwatches; i++) {
+        if (z->wwatches[i].addr == addr && z->wwatches[i].size == size) return 0;
+    }
+    if (z->nwwatches >= NAT_MAX_WW) return -1;
+    if (!z->wevents) z->wevents = sim_xcalloc(NAT_WEV_CAP, sizeof *z->wevents);
+    if (!z->wdetails) z->wdetails = sim_xcalloc(NAT_WEV_CAP, sizeof *z->wdetails);
+    if (!z->ww_cycle_seen && z->nsrc_lines) z->ww_cycle_seen = sim_xcalloc(z->nsrc_lines, 1);
+    z->wwatches[z->nwwatches].name = sim_xstrdup(name);
+    z->wwatches[z->nwwatches].addr = addr;
+    z->wwatches[z->nwwatches].size = size;
+    z->wwatches[z->nwwatches].pending_hit = 0;
+    z->nwwatches++;
+#ifdef _WIN32
+    sync_native_trace_active(z);
+#endif
+    return 0;
+}
+
+static int b_write_watch_remove(sim_backend *b, uint64_t addr, uint32_t size)
+{
+    nat *z = b->impl;
+    int i;
+    for (i = 0; i < z->nwwatches; i++) {
+        if (z->wwatches[i].addr == addr && z->wwatches[i].size == size) {
+            free(z->wwatches[i].name);
+            for (; i + 1 < z->nwwatches; i++) z->wwatches[i] = z->wwatches[i + 1];
+            z->nwwatches--;
+#ifdef _WIN32
+            sync_native_trace_active(z);
+#endif
+            return 0;
+        }
+    }
+    return -1;
+}
+
+static size_t b_write_watch_read(sim_backend *b, uint64_t after_seq, sim_write_event *out, size_t cap)
+{
+    nat *z = b->impl;
+    size_t i, n = 0;
+    if (!z->wevents || !z->wev_count) return 0;
+    for (i = 0; i < z->wev_count; i++) {
+        const sim_write_event *ev = &z->wevents[(z->wev_head + i) % NAT_WEV_CAP];
+        if (ev->seq <= after_seq) continue;
+        if (out && n < cap) out[n] = *ev;
+        n++;
+    }
+    return n;
+}
+
+static int b_write_watch_detail(sim_backend *b, uint64_t seq,
+                                sim_call_frame *frames, size_t fcap, size_t *nf,
+                                sim_path_step *steps, size_t scap, size_t *ns,
+                                sim_path_step *cycle_lines, size_t ccap, size_t *nc)
+{
+    nat *z = b->impl;
+    size_t i, k;
+    if (nf) *nf = 0;
+    if (ns) *ns = 0;
+    if (nc) *nc = 0;
+    if (!z->wevents || !z->wdetails || !z->wev_count) return -1;
+    for (i = 0; i < z->wev_count; i++) {
+        size_t pos = (z->wev_head + i) % NAT_WEV_CAP;
+        if (z->wevents[pos].seq != seq) continue;
+        {
+            const nat_wev_detail_t *dt = &z->wdetails[pos];
+            if (nf) *nf = dt->nframes;
+            if (frames) {
+                for (k = 0; k < dt->nframes && k < fcap; k++) frames[k] = dt->frames[k];
+            }
+            if (ns) *ns = dt->npath;
+            if (steps) {
+                for (k = 0; k < dt->npath && k < scap; k++) {
+                    int32_t lid = dt->path_lids[k];
+                    steps[k].file_id = z->src_lines[lid].file_id;
+                    steps[k].line = z->src_lines[lid].line;
+                    steps[k].func = z->src_lines[lid].func ? z->src_lines[lid].func : "";
+                }
+            }
+            if (nc) *nc = dt->ncycle;
+            if (cycle_lines) {
+                for (k = 0; k < dt->ncycle && k < ccap; k++) {
+                    int32_t lid = dt->cycle_lids[k];
+                    cycle_lines[k].file_id = z->src_lines[lid].file_id;
+                    cycle_lines[k].line = z->src_lines[lid].line;
+                    cycle_lines[k].func = z->src_lines[lid].func ? z->src_lines[lid].func : "";
+                }
+            }
+            return 0;
+        }
+    }
+    return -1;
+}
+
+static void b_write_watch_clear(sim_backend *b)
+{
+    nat *z = b->impl;
+    size_t i;
+    if (z->wdetails) {
+        for (i = 0; i < NAT_WEV_CAP; i++) {
+            free(z->wdetails[i].cycle_lids);
+            z->wdetails[i].cycle_lids = NULL;
+            z->wdetails[i].ncycle = 0;
+        }
+    }
+    z->wev_head = 0;
+    z->wev_count = 0;
+}
+
+static void b_exec_stats(sim_backend *b, sim_exec_stats *st)
+{
+    nat *z = b->impl;
+    memset(st, 0, sizeof *st);
+    st->calls = z->calls;
+}
+
 static int b_reset(sim_backend *b, char *err, size_t errlen)
 {
     nat *z = b->impl;
@@ -1552,6 +2041,13 @@ static int b_reset(sim_backend *b, char *err, size_t errlen)
         else memset((void *)(uintptr_t)r->lo, 0, (size_t)(r->hi - r->lo));
     }
     z->heap_used = 0;
+    z->dbg_mode = SIM_DBG_RUN;
+    z->dbg_last_lid = -1;
+    if (!z->trace_keep_on_reset) b_trace_clear(b);
+    b_write_watch_clear(b);
+#ifdef _WIN32
+    sync_native_trace_active(z);
+#endif
     return 0;
 }
 
@@ -1559,6 +2055,7 @@ static int b_reset(sim_backend *b, char *err, size_t errlen)
 
 #ifdef _WIN32
 static volatile LONG g_in_call, g_stop;
+static volatile int g_dbg_abort;
 static const char *volatile g_call_name;
 static void *g_jmp[5];
 static volatile uintptr_t g_stack;
@@ -1879,12 +2376,24 @@ static int b_call(sim_backend *b, const sim_func *f, const int64_t *args, int na
     g_call_name = f->name;
     g_stack = (uintptr_t)__builtin_frame_address(0);
     g_timeout = 0;
+    g_dbg_abort = 0;
     g_exception = 0;
     g_instruction = 0;
     g_stopped_at = 0;
+    z->trace_last_lid = -1;
+    z->dbg_last_lid = -1;
+    z->ww_depth = 0;
+    z->ww_path_head = 0;
+    z->ww_path_count = 0;
+    z->ww_path_last_lid = -1;
+    if (z->ww_cycle_seen && z->nsrc_lines) memset(z->ww_cycle_seen, 0, z->nsrc_lines);
     if (__builtin_setjmp(g_jmp)) {
         g_in_call = 0;   /* 復帰させた側が 0 にしているが、念のため */
         g_deadline = 0;
+        if (g_dbg_abort) {
+            snprintf(err, errlen, "デバッグ実行が中断されました");
+            return -1;
+        }
         if (g_timeout)
             snprintf(err, errlen, "native: 関数 %s が %u ミリ秒たっても戻りません（native_timeout_ms）。周辺機能は模擬しないので、レジスタのビットが変わるのを待つループは終わりません。待っているレジスタに CSV で値を入れるか、その関数をスタブにしてください",
                      g_call_name, z->timeout_ms);
@@ -2424,10 +2933,18 @@ static int read_dwarf(nat *z, char *err, size_t errlen)
                 c = &z->code_syms[z->ncode_syms++];
                 c->name = ar_strdup(&z->st.ar, name); c->addr = loaded + rva;
             }
-            /* DLL に入れる部品の関数ポインタ（sim_native_clear_range が sim.exe の側を呼ぶのに使う） */
+            /* DLL に入れる部品の関数ポインタ（sim_native_clear_range / トレースが sim.exe の側を呼ぶのに使う） */
             if (!(pe_u32(h + 36) & IMAGE_SCN_MEM_EXECUTE) && (pe_u32(h + 36) & IMAGE_SCN_MEM_WRITE) &&
-                sym[16] == 2 && !strcmp(name, "__sim_host_clear") && rva + 8 <= image_size)
-                z->host_slot = loaded + rva;
+                sym[16] == 2 && rva + 8 <= image_size) {
+                if (!strcmp(name, "__sim_host_clear")) z->host_slot = loaded + rva;
+                else if (!strcmp(name, "__sim_host_trace_line")) z->trace_host_slot = loaded + rva;
+                else if (!strcmp(name, "__sim_trace_active")) z->trace_active_slot = loaded + rva;
+                else if (!strcmp(name, "__sim_ww_active")) z->ww_active_slot = loaded + rva;
+                else if (!strcmp(name, "__sim_host_write_pre")) z->ww_pre_slot = loaded + rva;
+                else if (!strcmp(name, "__sim_host_write_post")) z->ww_post_slot = loaded + rva;
+                else if (!strcmp(name, "__sim_host_enter")) z->ww_enter_slot = loaded + rva;
+                else if (!strcmp(name, "__sim_host_leave")) z->ww_leave_slot = loaded + rva;
+            }
         }
         i += 1 + aux;
     }
@@ -2819,12 +3336,240 @@ static void host_clear(unsigned long long first, unsigned long long end, int inc
     if (end > a) memset((void *)(uintptr_t)a, 0, (size_t)(end - a));
 }
 
-/* DLL の __sim_host_clear に host_clear の番地を入れる（DLL のセクションの中身を控える前に行う） */
+/* DLL の __sim_trace_line から呼ばれる（製品の関数の実行中に動く） */
+static void host_trace_line(unsigned int unit_tag, int local_id, int depth)
+{
+    nat *z = g_clear_nat;
+    size_t i;
+    int32_t lid = -1;
+    const nat_src_line_t *sl;
+    if (!z || local_id < 0) return;
+    for (i = 0; i < z->ntunits; i++) {
+        if (z->tunits[i].unit_tag == unit_tag) {
+            if ((size_t)local_id < z->tunits[i].nlocal) lid = z->tunits[i].local_to_lid[local_id];
+            break;
+        }
+    }
+    if (lid < 0 || (size_t)lid >= z->nsrc_lines) return;
+    sl = &z->src_lines[lid];
+    if (z->nwwatches > 0) {
+        if (z->ww_cycle_seen) z->ww_cycle_seen[lid] = 1;
+        if (lid != z->ww_path_last_lid) {
+            size_t pos;
+            z->ww_path_last_lid = lid;
+            if (z->ww_path_count < NAT_WW_PATH_CAP) {
+                pos = (z->ww_path_head + z->ww_path_count) % NAT_WW_PATH_CAP;
+                z->ww_path_count++;
+            } else {
+                pos = z->ww_path_head;
+                z->ww_path_head = (z->ww_path_head + 1) % NAT_WW_PATH_CAP;
+            }
+            z->ww_path[pos] = lid;
+        }
+    }
+    if (z->trace_enabled && lid != z->trace_last_lid) {
+        z->trace_last_lid = lid;
+        z->line_hits[lid]++;
+        z->line_total_hits[lid]++;
+        z->line_last_cycle[lid] = z->trace_cycle;
+        if ((!z->trace_func_filter || !z->trace_func_filter[0] ||
+             sim_strcasestr_found(sl->func ? sl->func : "", z->trace_func_filter)) &&
+            z->trace_ring && z->trace_cap > 0) {
+            size_t pos;
+            if (z->trace_count < z->trace_cap) {
+                pos = (z->trace_head + z->trace_count) % z->trace_cap;
+                z->trace_count++;
+            } else {
+                pos = z->trace_head;
+                z->trace_head = (z->trace_head + 1) % z->trace_cap;
+            }
+            z->trace_ring[pos].seq = ++z->trace_seq;
+            z->trace_ring[pos].cycle = z->trace_cycle;
+            z->trace_ring[pos].file_id = sl->file_id;
+            z->trace_ring[pos].line = sl->line;
+            z->trace_ring[pos].func = sl->func ? sl->func : "";
+        }
+    }
+    if (z->dbg_cb && lid != z->dbg_last_lid) {
+        int hit = 0;
+        const char *reason = NULL;
+        z->dbg_last_lid = lid;
+        if (z->line_bp && z->line_bp[lid]) { hit = 1; reason = "breakpoint"; }
+        else if (z->dbg_mode == SIM_DBG_PAUSE) { hit = 1; reason = "pause"; }
+        else if (z->dbg_mode == SIM_DBG_STEP_INTO && lid != z->dbg_step_lid) { hit = 1; reason = "step"; }
+        else if (z->dbg_mode == SIM_DBG_STEP_OVER && lid != z->dbg_step_lid && depth <= z->dbg_step_depth) { hit = 1; reason = "step"; }
+        else if (z->dbg_mode == SIM_DBG_STEP_OUT && depth < z->dbg_step_depth) { hit = 1; reason = "step"; }
+        if (hit) {
+            sim_dbg_state st;
+            int act;
+            st.paused = 1;
+            st.file_id = sl->file_id;
+            st.line = sl->line;
+            st.func = sl->func ? sl->func : "";
+            st.reason = reason;
+            /* ブレーク停止中はタイムアウト監視を一時停止 */
+            g_in_call = 0;
+            g_deadline = 0;
+            act = z->dbg_cb(z->dbg_ctx, &st);
+            if (act == SIM_DBG_ABORT) {
+                z->dbg_mode = SIM_DBG_RUN;
+                sync_native_trace_active(z);
+                g_dbg_abort = 1;
+                __builtin_longjmp(g_jmp, 1);
+            }
+            z->dbg_mode = act;
+            z->dbg_step_depth = depth;
+            z->dbg_step_lid = lid;
+            sync_native_trace_active(z);
+            g_deadline = z->timeout_ms ? sim_now_ns() + (uint64_t)z->timeout_ms * 1000000u : 0;
+            g_in_call = 1;
+        }
+    }
+}
+
+static uint64_t nat_read_u64_le(uint64_t addr, uint32_t size)
+{
+    const uint8_t *p = (const uint8_t *)(uintptr_t)addr;
+    uint32_t n = size > 8 ? 8 : size, i;
+    uint64_t v = 0;
+    for (i = n; i > 0; i--) v = (v << 8) | p[i - 1];
+    return v;
+}
+
+static void host_enter(int depth)
+{
+    nat *z = g_clear_nat;
+    (void)depth;
+    if (!z || z->ww_depth >= NAT_WW_STACK_CAP) return;
+    z->ww_stack_lids[z->ww_depth++] = z->ww_path_last_lid;
+}
+
+static void host_leave(int depth)
+{
+    nat *z = g_clear_nat;
+    (void)depth;
+    if (!z || !z->ww_depth) return;
+    z->ww_depth--;
+}
+
+static void host_write_pre(const void *dst, unsigned int size, unsigned int unit_tag, int local_id)
+{
+    nat *z = g_clear_nat;
+    uint64_t a = (uint64_t)(uintptr_t)dst, ae = a + (size ? size : 1u);
+    int i;
+    (void)unit_tag; (void)local_id;
+    if (!z || !z->nwwatches) return;
+    for (i = 0; i < z->nwwatches; i++) {
+        nat_ww_t *w = &z->wwatches[i];
+        if (a < w->addr + w->size && ae > w->addr) {
+            w->pending_old = nat_read_u64_le(w->addr, w->size);
+            w->pending_hit = 1;
+        }
+    }
+}
+
+static void host_write_post(const void *dst, unsigned int size, unsigned int unit_tag, int local_id)
+{
+    nat *z = g_clear_nat;
+    int i;
+    int32_t lid = -1;
+    int fid = -1;
+    uint32_t ln = 0;
+    const char *fn = "";
+    (void)dst; (void)size;
+    if (!z || !z->nwwatches || !z->wevents) return;
+    if (unit_tag && local_id >= 0) {
+        size_t u;
+        for (u = 0; u < z->ntunits; u++) {
+            if (z->tunits[u].unit_tag == unit_tag) {
+                if ((size_t)local_id < z->tunits[u].nlocal) lid = z->tunits[u].local_to_lid[local_id];
+                break;
+            }
+        }
+    } else if (z->trace_last_lid >= 0) {
+        lid = z->trace_last_lid;
+    }
+    if (lid >= 0 && (size_t)lid < z->nsrc_lines) {
+        fid = z->src_lines[lid].file_id;
+        ln = z->src_lines[lid].line;
+        fn = z->src_lines[lid].func ? z->src_lines[lid].func : "";
+    }
+    for (i = 0; i < z->nwwatches; i++) {
+        nat_ww_t *w = &z->wwatches[i];
+        size_t pos;
+        if (!w->pending_hit) continue;
+        w->pending_hit = 0;
+        if (z->wev_count < NAT_WEV_CAP) {
+            pos = (z->wev_head + z->wev_count) % NAT_WEV_CAP;
+            z->wev_count++;
+        } else {
+            pos = z->wev_head;
+            z->wev_head = (z->wev_head + 1) % NAT_WEV_CAP;
+        }
+        z->wevents[pos].seq = ++z->wev_seq;
+        z->wevents[pos].cycle = z->trace_cycle ? z->trace_cycle : (uint32_t)z->calls;
+        z->wevents[pos].var_name = w->name;
+        z->wevents[pos].addr = w->addr;
+        z->wevents[pos].size = w->size;
+        z->wevents[pos].old_val = w->pending_old;
+        z->wevents[pos].new_val = nat_read_u64_le(w->addr, w->size);
+        z->wevents[pos].pc = 0;
+        z->wevents[pos].file_id = fid;
+        z->wevents[pos].line = ln;
+        z->wevents[pos].func = fn;
+        if (z->wdetails) {
+            nat_wev_detail_t *dt = &z->wdetails[pos];
+            size_t k, nf = 0, nc = 0;
+            free(dt->cycle_lids);
+            dt->cycle_lids = NULL;
+            dt->frames[nf].file_id = fid;
+            dt->frames[nf].line = ln;
+            dt->frames[nf].pc = 0;
+            dt->frames[nf].func = fn;
+            nf++;
+            for (k = z->ww_depth; k > 0 && nf < NAT_WW_STACK_CAP; k--) {
+                int32_t clid = z->ww_stack_lids[k - 1];
+                if (clid < 0 || (size_t)clid >= z->nsrc_lines) continue;
+                dt->frames[nf].file_id = z->src_lines[clid].file_id;
+                dt->frames[nf].line = z->src_lines[clid].line;
+                dt->frames[nf].pc = 0;
+                dt->frames[nf].func = z->src_lines[clid].func ? z->src_lines[clid].func : "";
+                nf++;
+            }
+            dt->nframes = nf;
+            dt->npath = z->ww_path_count;
+            for (k = 0; k < z->ww_path_count; k++)
+                dt->path_lids[k] = z->ww_path[(z->ww_path_head + k) % NAT_WW_PATH_CAP];
+            if (z->ww_cycle_seen) {
+                for (k = 0; k < z->nsrc_lines; k++) if (z->ww_cycle_seen[k]) nc++;
+                if (nc > 0) {
+                    dt->cycle_lids = sim_xmalloc(nc * sizeof *dt->cycle_lids);
+                    nc = 0;
+                    for (k = 0; k < z->nsrc_lines; k++) if (z->ww_cycle_seen[k]) dt->cycle_lids[nc++] = (int32_t)k;
+                }
+            }
+            dt->ncycle = nc;
+        }
+    }
+}
+
+/* DLL の __sim_host_clear / __sim_host_trace_line にホスト関数の番地を入れる（セクションを控える前に行う） */
 static void connect_host(nat *z)
 {
     void (*fn)(unsigned long long, unsigned long long, int) = host_clear;
+    void (*tfn)(unsigned int, int, int) = host_trace_line;
+    void (*wpre)(const void *, unsigned int, unsigned int, int) = host_write_pre;
+    void (*wpost)(const void *, unsigned int, unsigned int, int) = host_write_post;
+    void (*went)(int) = host_enter;
+    void (*wlv)(int) = host_leave;
     g_clear_nat = z;
     if (z->host_slot) memcpy((void *)(uintptr_t)z->host_slot, &fn, sizeof fn);
+    if (z->trace_host_slot) memcpy((void *)(uintptr_t)z->trace_host_slot, &tfn, sizeof tfn);
+    if (z->ww_pre_slot) memcpy((void *)(uintptr_t)z->ww_pre_slot, &wpre, sizeof wpre);
+    if (z->ww_post_slot) memcpy((void *)(uintptr_t)z->ww_post_slot, &wpost, sizeof wpost);
+    if (z->ww_enter_slot) memcpy((void *)(uintptr_t)z->ww_enter_slot, &went, sizeof went);
+    if (z->ww_leave_slot) memcpy((void *)(uintptr_t)z->ww_leave_slot, &wlv, sizeof wlv);
+    sync_native_trace_active(z);
 }
 #endif
 
@@ -2894,6 +3639,15 @@ sim_backend *native_backend_open(const sim_open_opts *o, int *handled, char *err
         if (!strcmp(s, "off")) z->near_on = 0;
         else if (strcmp(s, "on")) {
             snprintf(err, errlen, "sim.cfg: native_near = %s は on / off にしてください", s);
+            goto fail;
+        }
+    }
+    z->trace_inst = o->enable_trace ? 1 : 0;
+    if ((s = sim_cfg_get(&z->cfg, "native_trace"))) {
+        if (!strcmp(s, "on")) z->trace_inst = 1;
+        else if (!strcmp(s, "off")) z->trace_inst = 0;
+        else {
+            snprintf(err, errlen, "sim.cfg: native_trace = %s は on / off にしてください", s);
             goto fail;
         }
     }
@@ -2972,6 +3726,26 @@ sim_backend *native_backend_open(const sim_open_opts *o, int *handled, char *err
     b->alloc = b_alloc;
     b->reset = b_reset;
     b->set_csv_stubs = b_set_csv_stubs;
+    b->exec_stats = b_exec_stats;
+    if (z->trace_inst) {
+        b->src_file_count = b_src_file_count;
+        b->src_file_at = b_src_file_at;
+        b->trace_configure = b_trace_configure;
+        b->trace_begin_cycle = b_trace_begin_cycle;
+        b->trace_read_hits = b_trace_read_hits;
+        b->trace_read_events = b_trace_read_events;
+        b->trace_clear = b_trace_clear;
+        b->bp_set = b_bp_set;
+        b->bp_remove = b_bp_remove;
+        b->bp_list = b_bp_list;
+        b->dbg_set_pause_cb = b_dbg_set_pause_cb;
+        b->dbg_request_pause = b_dbg_request_pause;
+        b->write_watch_add = b_write_watch_add;
+        b->write_watch_remove = b_write_watch_remove;
+        b->write_watch_read = b_write_watch_read;
+        b->write_watch_detail = b_write_watch_detail;
+        b->write_watch_clear = b_write_watch_clear;
+    }
     b->close = b_close;
     b->print_info = b_print_info;
     b->cpu_hz = 0;

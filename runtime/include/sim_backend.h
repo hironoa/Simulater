@@ -87,6 +87,94 @@ typedef struct {
 
 typedef struct sim_backend sim_backend;
 
+/* ソースファイル情報（リアルタイムソースコードトレース・デバッグ用） */
+typedef struct {
+    int id;                  /* 0 .. src_file_count-1 */
+    const char *name;        /* デバッグ情報内の表示名（例: "app.c"） */
+    const char *path;        /* 解決済みのローカルファイルパス（見つからなければ NULL） */
+} sim_src_file;
+
+/* トレース設定 */
+typedef struct {
+    int enabled;             /* 0 = OFF（オーバーヘッドなし）, 1 = ON */
+    const char *func_filter; /* NULL または "" なら全関数、指定時は一致する関数のみ時系列ログ記録 */
+    size_t max_events;       /* 時系列リングバッファ上限（0 なら既定 2000） */
+    int keep_on_reset;       /* 1 なら reset() しても累積通過回数（total_hits）を保持する（バッチカバレッジ用） */
+} sim_trace_cfg;
+
+/* 通過行の集計（1 周期 / 累積） */
+typedef struct {
+    int file_id;             /* sim_src_file.id */
+    uint32_t line;           /* 1 始まりの行番号 */
+    uint32_t hits;           /* 直近周期での通過回数 */
+    uint32_t total_hits;     /* 累積通過回数 */
+    uint32_t last_cycle;     /* 最後に通過した周期番号 */
+    const char *func;        /* 所属関数名（不明なら ""） */
+} sim_trace_hit;
+
+/* 時系列トレースログの 1 エントリ */
+typedef struct {
+    uint64_t seq;            /* 単調増加シーケンス番号（1 始まり） */
+    uint32_t cycle;          /* 呼び出し周期番号 */
+    int file_id;             /* sim_src_file.id */
+    uint32_t line;           /* 1 始まりの行番号 */
+    const char *func;        /* 所属関数名（不明なら ""） */
+} sim_trace_event;
+
+/* デバッグ実行制御（ブレークポイント・行ステップ） */
+typedef enum {
+    SIM_DBG_ABORT = -1,    /* 呼び出しを中断して復帰（リセット時など） */
+    SIM_DBG_RUN = 0,       /* 続行（次のブレークポイントまで） */
+    SIM_DBG_STEP_INTO = 1, /* 次のソース行で停止（関数内へ入る） */
+    SIM_DBG_STEP_OVER = 2, /* 同じか浅い呼び出し深さの次のソース行で停止 */
+    SIM_DBG_STEP_OUT = 3,  /* 呼び出し元のソース行で停止 */
+    SIM_DBG_PAUSE = 4      /* 次に到達した任意のソース行で停止 */
+} sim_dbg_action;
+
+typedef struct {
+    int paused;            /* 1 ならブレークまたはステップで関数途中に停止中 */
+    int file_id;           /* 停止中のソースファイル ID（不明なら -1） */
+    uint32_t line;         /* 停止中の行番号（不明なら 0） */
+    const char *func;      /* 停止中の関数名（不明なら ""） */
+    const char *reason;    /* "breakpoint" / "step" / "pause" / "" */
+} sim_dbg_state;
+
+typedef struct {
+    int file_id;
+    uint32_t line;
+} sim_bp_loc;
+
+typedef int (*sim_dbg_pause_cb)(void *ctx, const sim_dbg_state *st);
+
+/* コールスタックの 1 フレーム / 実行パスの 1 行 */
+typedef struct {
+    int file_id;             /* sim_src_file.id（不明なら -1） */
+    uint32_t line;           /* 1 始まりの行番号（不明なら 0） */
+    uint32_t pc;             /* RL78 の PC（native では 0） */
+    const char *func;        /* 関数名（不明なら ""） */
+} sim_call_frame;
+
+typedef struct {
+    int file_id;
+    uint32_t line;
+    const char *func;
+} sim_path_step;
+
+/* 変数書き換え元の逆引き（データ・ウォッチポイント）の 1 イベント */
+typedef struct {
+    uint64_t seq;            /* 単調増加シーケンス番号（1 始まり） */
+    uint32_t cycle;          /* 呼び出し周期番号 */
+    const char *var_name;    /* 監視対象の名前 */
+    uint64_t addr;           /* 監視対象の先頭アドレス */
+    uint32_t size;           /* 監視対象のバイト数 */
+    uint64_t old_val;        /* 書き込み前の値（最大 8 バイト） */
+    uint64_t new_val;        /* 書き込み後の値（最大 8 バイト） */
+    uint32_t pc;             /* RL78 の PC（native では 0） */
+    int file_id;             /* ソースファイル ID（不明なら -1） */
+    uint32_t line;           /* 行番号（不明なら 0） */
+    const char *func;        /* 書き換えた関数名（不明なら ""） */
+} sim_write_event;
+
 /* 実行の統計（exec_stats）。単位はターゲットの命令数とクロック数 */
 typedef struct {
     uint64_t insns;          /* これまでに実行した命令数（スタートアップを含む） */
@@ -113,6 +201,7 @@ typedef struct {
     int lmf_names;
     int trace_startup;       /* スタートアップを単命令で診断 */
     unsigned trace_head, trace_tail; /* 0 は既定（50 / 100） */
+    int enable_trace;        /* 1 なら exec = native 等でソース行トレース用の計装を有効にする（sim gui 用） */
     int verbose;             /* 1 なら読み込み中の警告や詳細を標準エラーに出す */
 } sim_open_opts;
 
@@ -171,6 +260,32 @@ struct sim_backend {
      * 関数が見つからないなどで失敗したら -1 と err を返し、CSV による置換は 1 つもない状態にする */
     int (*set_csv_stubs)(sim_backend *b, const char *const *origs, const char *const *stubs, int n,
                          char *err, size_t errlen);
+
+    /* 省略可: ソース行情報とリアルタイムトレース */
+    size_t (*src_file_count)(sim_backend *b);
+    const sim_src_file *(*src_file_at)(sim_backend *b, size_t i);
+    int (*trace_configure)(sim_backend *b, const sim_trace_cfg *cfg);
+    void (*trace_begin_cycle)(sim_backend *b, uint32_t cycle);
+    size_t (*trace_read_hits)(sim_backend *b, sim_trace_hit *out, size_t cap, int only_last_cycle);
+    size_t (*trace_read_events)(sim_backend *b, uint64_t after_seq, sim_trace_event *out, size_t cap);
+    void (*trace_clear)(sim_backend *b);
+
+    /* 省略可: 行ブレークポイントと行ステップ実行 */
+    int (*bp_set)(sim_backend *b, int file_id, uint32_t line);
+    int (*bp_remove)(sim_backend *b, int file_id, uint32_t line);
+    size_t (*bp_list)(sim_backend *b, sim_bp_loc *out, size_t cap);
+    void (*dbg_set_pause_cb)(sim_backend *b, sim_dbg_pause_cb cb, void *ctx);
+    void (*dbg_request_pause)(sim_backend *b);
+
+    /* 省略可: 変数書き換え元の逆引き（データ・ウォッチポイント） */
+    int (*write_watch_add)(sim_backend *b, const char *name, uint64_t addr, uint32_t size);
+    int (*write_watch_remove)(sim_backend *b, uint64_t addr, uint32_t size);
+    size_t (*write_watch_read)(sim_backend *b, uint64_t after_seq, sim_write_event *out, size_t cap);
+    int (*write_watch_detail)(sim_backend *b, uint64_t seq,
+                              sim_call_frame *frames, size_t fcap, size_t *nf,
+                              sim_path_step *steps, size_t scap, size_t *ns,
+                              sim_path_step *cycle_lines, size_t ccap, size_t *nc);
+    void (*write_watch_clear)(sim_backend *b);
 
     int csv_init;            /* 0 auto, 1 once, 2 every */
     void *impl;              /* バックエンド固有のデータ */
