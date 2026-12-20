@@ -1356,6 +1356,41 @@ static int b_write_watch_detail(sim_backend *b, uint64_t seq,
     return -1;
 }
 
+/* 命令の SP 変化量（+ は解放/復元、- は確保）を返す。
+ * RET/RETI/RETB のときは *is_ret = 1、分岐・CALL・スキップ・直接 SP 代入のときは *stops_flow = 1。 */
+static int rl78_insn_sp_delta(rl78_cpu *cpu, uint32_t addr, int *out_delta,
+                              int *is_ret, int *stops_flow)
+{
+    char d[64];
+    int len = rl78_disasm(cpu, addr, d, sizeof d);
+    uint8_t op0, op1;
+    *out_delta = 0;
+    *is_ret = 0;
+    *stops_flow = 0;
+    if (len <= 0) { *stops_flow = 1; return 0; }
+    op0 = rl78_bus_read8(cpu, addr);
+    op1 = len >= 2 ? rl78_bus_read8(cpu, addr + 1u) : 0;
+    if (op0 == 0xD7u || (op0 == 0x61u && (op1 == 0xECu || op1 == 0xFCu))) {
+        *is_ret = 1;
+        return len;
+    }
+    if (op0 == 0x10u) { *out_delta = (int)op1; return len; }          /* ADDW SP, #imm8 */
+    if (op0 == 0x20u) { *out_delta = -(int)op1; return len; }         /* SUBW SP, #imm8 */
+    if (op0 == 0xC0u || op0 == 0xC2u || op0 == 0xC4u || op0 == 0xC6u) {
+        *out_delta = 2; return len;                                   /* POP rp */
+    }
+    if (op0 == 0xC1u || op0 == 0xC3u || op0 == 0xC5u || op0 == 0xC7u) {
+        *out_delta = -2; return len;                                  /* PUSH rp */
+    }
+    if (op0 == 0x61u && op1 == 0xCDu) { *out_delta = 2; return len; } /* POP PSW */
+    if (op0 == 0x61u && op1 == 0xDDu) { *out_delta = -2; return len; }/* PUSH PSW */
+    if (d[0] == 'B' || strncmp(d, "CALL", 4) == 0 || strncmp(d, "SK", 2) == 0 ||
+        strncmp(d, "MOVW SP,", 8) == 0 || strncmp(d, "MOV SP", 6) == 0) {
+        *stops_flow = 1;
+    }
+    return len;
+}
+
 static size_t b_read_locals(sim_backend *b, sim_local_val *out, size_t cap)
 {
     be_t *z = b->impl;
@@ -1373,16 +1408,49 @@ static size_t b_read_locals(sim_backend *b, sim_local_val *out, size_t cap)
     if (!fi) return 0;
     /* CA78K0R の LMF はスタック変数・レジスタ引数ともプロローグ完了後の格納先を記録する。
      * 行番号表で関数入口より後ろにある最小のアドレスを本体開始とみなし、
-     * それより前の停止位置（プロローグ未完了）では変数を返さない。 */
+     * プロローグ未完了の位置では変数を返さない。さらにエピローグで SP 復元・フレーム破棄が
+     * 始まった位置（RET 到達や、残り解放量がプロローグ確保量と一致しない位置）でも返さない。 */
     {
-        uint32_t body_addr = 0;
+        uint32_t body_addr = 0, fn_end = fi->f.addr + fi->size;
+        int frame_bytes = 0, prologue_ok = 0;
+        int cur_delta = 0, cur_ret = 0, cur_stop = 0;
         for (i = 0; i < z->st.nlines; i++) {
             uint32_t la = z->st.lines[i].addr;
-            if (la > fi->f.addr && la < fi->f.addr + fi->size) {
+            if (la > fi->f.addr && la < fn_end) {
                 if (body_addr == 0 || la < body_addr) body_addr = la;
             }
         }
         if (pc <= fi->f.addr || (body_addr > 0 && pc < body_addr)) return 0;
+        rl78_insn_sp_delta(z->cpu, pc, &cur_delta, &cur_ret, &cur_stop);
+        if (cur_ret) return 0;
+        if (body_addr > fi->f.addr) {
+            uint32_t a = fi->f.addr;
+            int steps = 0;
+            prologue_ok = 1;
+            while (a < body_addr && steps++ < 64) {
+                int delta = 0, is_ret = 0, stop = 0;
+                int len = rl78_insn_sp_delta(z->cpu, a, &delta, &is_ret, &stop);
+                if (len <= 0 || is_ret || stop) { prologue_ok = 0; break; }
+                frame_bytes -= delta;
+                a += (uint32_t)len;
+            }
+            if (a != body_addr) prologue_ok = 0;
+        }
+        if (prologue_ok) {
+            uint32_t a = pc;
+            int rem_free = 0, steps = 0;
+            while (a < fn_end && steps++ < 64) {
+                int delta = 0, is_ret = 0, stop = 0;
+                int len = rl78_insn_sp_delta(z->cpu, a, &delta, &is_ret, &stop);
+                if (len <= 0 || stop) break;
+                if (is_ret) {
+                    if (rem_free != frame_bytes) return 0;
+                    break;
+                }
+                rem_free += delta;
+                a += (uint32_t)len;
+            }
+        }
         for (i = 0; i < (size_t)fi->nlocals; i++) {
             const rl78_localinfo *lv = &fi->locals[i];
             const sim_type *t = lv->type;

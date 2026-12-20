@@ -37,6 +37,11 @@ typedef struct {
     sim_backend *b;
     int got_a, got_l8, got_l16, got_l32, got_r;
     uint64_t val_a, val_l8, val_l16, val_l32, val_r;
+    int step_pause;
+    int seen_all_set;
+    int bad_after_set;
+    size_t last_n;
+    int stop_count;
 } locals_rec_t;
 
 static int test_locals_cb(void *ctx, const sim_dbg_state *st)
@@ -45,15 +50,24 @@ static int test_locals_cb(void *ctx, const sim_dbg_state *st)
     if (lr->b && lr->b->read_locals && st->func && strcmp(st->func, "f_locals") == 0) {
         sim_local_val locs[32];
         size_t n = lr->b->read_locals(lr->b, locs, 32), i;
+        int cur_a = 0, cur_l8 = 0, cur_l16 = 0, cur_l32 = 0;
+        uint64_t va = 0, v8 = 0, v16 = 0, v32 = 0;
+        lr->stop_count++;
+        lr->last_n = n;
         for (i = 0; i < n; i++) {
-            if (strcmp(locs[i].name, "a") == 0) { lr->got_a = 1; lr->val_a = locs[i].raw; }
-            else if (strcmp(locs[i].name, "l8") == 0) { lr->got_l8 = 1; lr->val_l8 = locs[i].raw; }
-            else if (strcmp(locs[i].name, "l16") == 0) { lr->got_l16 = 1; lr->val_l16 = locs[i].raw; }
-            else if (strcmp(locs[i].name, "l32") == 0) { lr->got_l32 = 1; lr->val_l32 = locs[i].raw; }
+            if (strcmp(locs[i].name, "a") == 0) { lr->got_a = 1; lr->val_a = locs[i].raw; cur_a = 1; va = locs[i].raw; }
+            else if (strcmp(locs[i].name, "l8") == 0) { lr->got_l8 = 1; lr->val_l8 = locs[i].raw; cur_l8 = 1; v8 = locs[i].raw; }
+            else if (strcmp(locs[i].name, "l16") == 0) { lr->got_l16 = 1; lr->val_l16 = locs[i].raw; cur_l16 = 1; v16 = locs[i].raw; }
+            else if (strcmp(locs[i].name, "l32") == 0) { lr->got_l32 = 1; lr->val_l32 = locs[i].raw; cur_l32 = 1; v32 = locs[i].raw; }
             else if (strcmp(locs[i].name, "r") == 0) { lr->got_r = 1; lr->val_r = locs[i].raw; }
         }
+        if (cur_a && cur_l8 && cur_l16 && cur_l32 && va == 100 && v8 == 1 && v16 == 2 && v32 == 3) {
+            lr->seen_all_set = 1;
+        } else if (lr->seen_all_set && n > 0) {
+            lr->bad_after_set = 1;
+        }
     }
-    return SIM_DBG_RUN;
+    return lr->step_pause ? SIM_DBG_PAUSE : SIM_DBG_RUN;
 }
 
 int main(int argc, char **argv)
@@ -272,6 +286,17 @@ int main(int argc, char **argv)
             check(lr.got_l32 && lr.val_l32 == 3, "auto local l32 == 3");
             check(lr.got_r && lr.val_r == 100, "auto local r == 100");
             b->bp_remove(b, 0, 258);
+            /* 命令ごとの pause 停止でもプロローグ・エピローグ破棄後の誤読がないことを確認 */
+            memset(&lr, 0, sizeof lr);
+            lr.b = b;
+            lr.step_pause = 1;
+            b->dbg_request_pause(b);
+            check(b->call(b, floc, args, 1, &ret, err, sizeof err) == 0, "call f_locals(100) with per-insn pause");
+            check(ret == 106, "f_locals(100) with per-insn pause returned 106");
+            check(lr.stop_count >= 5, "per-insn pause stopped multiple times in f_locals");
+            check(lr.seen_all_set == 1, "per-insn pause observed valid locals (a=100,l8=1,l16=2,l32=3)");
+            check(lr.bad_after_set == 0, "no bogus locals returned during epilogue after SP restore");
+            check(lr.last_n == 0, "read_locals returns 0 at RET after SP restore");
             b->dbg_set_pause_cb(b, NULL, NULL);
         }
     }

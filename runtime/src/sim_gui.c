@@ -2891,10 +2891,41 @@ static void api_locals(sim_sock s)
     sim_buf_free(&b);
 }
 
+static int src_path_eq(const char *a, const char *b)
+{
+    if (!a || !b) return 0;
+    while (*a && *b) {
+        char ca = *a == '\\' ? '/' : *a;
+        char cb = *b == '\\' ? '/' : *b;
+#ifdef _WIN32
+        ca = (char)tolower((unsigned char)ca);
+        cb = (char)tolower((unsigned char)cb);
+#endif
+        if (ca != cb) return 0;
+        a++;
+        b++;
+    }
+    return *a == 0 && *b == 0;
+}
+
+/* 実ファイルパス (sf->path) に対応するデバッグ情報上の所属パス (sf->name) を返す */
+static const char *map_src_path_to_sym_file(const char *path)
+{
+    size_t i, n;
+    if (!path || !path[0] || !G.b || !G.b->src_file_count || !G.b->src_file_at) return NULL;
+    n = G.b->src_file_count(G.b);
+    for (i = 0; i < n; i++) {
+        const sim_src_file *sf = G.b->src_file_at(G.b, i);
+        if (!sf || !sf->path || !sf->path[0] || !sf->name || !sf->name[0]) continue;
+        if (src_path_eq(sf->path, path) && !src_path_eq(sf->name, path)) return sf->name;
+    }
+    return NULL;
+}
+
 static void api_peek(sim_sock s, req_t *r)
 {
     sj_value *doc, *arr, *el;
-    const char *scope_file, *scope_func;
+    const char *scope_file, *scope_func, *mapped_scope_file;
     sim_buf b;
     int first = 1, count = 0;
     doc = sj_parse(r->body ? r->body : "", r->body_len, NULL, 0);
@@ -2905,6 +2936,7 @@ static void api_peek(sim_sock s, req_t *r)
     scope_func = sj_get_str(doc, "func", "");
     sim_buf_init(&b);
     sim_mutex_lock(G.mu);
+    mapped_scope_file = scope_file[0] ? map_src_path_to_sym_file(scope_file) : NULL;
     sim_buf_printf(&b, "{\"step\":%llu,\"values\":{", (unsigned long long)G.step);
     for (el = arr->child; el && count < 128; el = el->next) {
         const char *nm;
@@ -2915,16 +2947,45 @@ static void api_peek(sim_sock s, req_t *r)
         if (el->type != SJ_STR || !el->str || !el->str[0] || strlen(el->str) > 256) continue;
         nm = el->str;
         count++;
-        /* スコープ優先順: 関数内 static (func@name) -> ファイル内 static (file/name) -> 無修飾 (グローバル/SFR) */
+        /* スコープ優先順: 関数内 static (file/func@name -> func@name) -> ファイル内 static (file/name) -> 無修飾 (グローバル/SFR)
+         * 実ファイルパス (sf->path) で見つからない場合は、対応するデバッグ情報上の所属パス (sf->name) にもフォールバックする。 */
         if (!strchr(nm, '@') && !strchr(nm, '/')) {
-            if (scope_func[0] && snprintf(cand, sizeof cand, "%s@%s", scope_func, nm) < (int)sizeof cand) {
-                ref = sim_ref_parse_symbol(G.c, cand, err, sizeof err);
+            if (scope_func[0]) {
+                if (scope_file[0] && snprintf(cand, sizeof cand, "%s/%s@%s", scope_file, scope_func, nm) < (int)sizeof cand) {
+                    ref = sim_ref_parse_symbol(G.c, cand, err, sizeof err);
+                }
+                if (!ref && mapped_scope_file &&
+                    snprintf(cand, sizeof cand, "%s/%s@%s", mapped_scope_file, scope_func, nm) < (int)sizeof cand) {
+                    ref = sim_ref_parse_symbol(G.c, cand, err, sizeof err);
+                }
+                if (!ref && snprintf(cand, sizeof cand, "%s@%s", scope_func, nm) < (int)sizeof cand) {
+                    ref = sim_ref_parse_symbol(G.c, cand, err, sizeof err);
+                }
             }
             if (!ref && scope_file[0] && snprintf(cand, sizeof cand, "%s/%s", scope_file, nm) < (int)sizeof cand) {
                 ref = sim_ref_parse_symbol(G.c, cand, err, sizeof err);
             }
+            if (!ref && mapped_scope_file && snprintf(cand, sizeof cand, "%s/%s", mapped_scope_file, nm) < (int)sizeof cand) {
+                ref = sim_ref_parse_symbol(G.c, cand, err, sizeof err);
+            }
         }
         if (!ref) ref = sim_ref_parse_symbol(G.c, nm, err, sizeof err);
+        if (!ref) {
+            const char *slash = strrchr(nm, '/');
+            if (slash && slash > nm && slash[1]) {
+                size_t plen = (size_t)(slash - nm);
+                if (plen < sizeof cand) {
+                    char pbuf[512];
+                    const char *mapped;
+                    memcpy(pbuf, nm, plen);
+                    pbuf[plen] = 0;
+                    mapped = map_src_path_to_sym_file(pbuf);
+                    if (mapped && snprintf(cand, sizeof cand, "%s/%s", mapped, slash + 1) < (int)sizeof cand) {
+                        ref = sim_ref_parse_symbol(G.c, cand, err, sizeof err);
+                    }
+                }
+            }
+        }
         if (!ref) continue;
         if (sim_ref_prefix(ref) != 0 || !scalar_t(sim_ref_type(ref))) {
             sim_ref_free(ref);
